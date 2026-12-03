@@ -5,6 +5,15 @@ targets:
     released: { tag_pattern: '^v\d+\.\d+\.\d+$' }
     # release.yml builds the dmg and deb from the root workspace.
     ships: [Cargo.lock]
+  android:
+    kind: mobile
+    # The Flutter app under mobile/, a product to come (owner): no release
+    # workflow publishes it yet, so no `released`. Its Dart packages are
+    # mobile/pubspec.lock; it builds crates/roost-mobile and roost-ssh
+    # through cargokit (mobile/rust_builder/android/build.gradle:
+    # manifestDir = "../../../crates/roost-mobile"), root workspace
+    # members locked by the root Cargo.lock.
+    ships: [mobile/pubspec.lock, Cargo.lock]
 lockfiles:
   # Its Cargo.toml: "A test tool, not product code", outside the root
   # workspace; only the Mac real-input test harness runs it.
