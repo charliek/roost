@@ -13,7 +13,7 @@
 //!   roostctl tab focus [--tab ID]
 //!   roostctl tab list
 //!   roostctl tab set-state --state STATE [--tab ID]
-//!   roostctl tab open --project-id N [--cwd … | --cwd-from-tab ID | --here] [--after-tab ID] [--focus | --no-activate] [--hold] [-- <cmd…>]
+//!   roostctl tab open --project-id N [--cwd … | --cwd-from-tab ID | --here] [--after-tab ID] [--focus | --no-activate] [--hold] [--shell] [-- <cmd…>]
 //!   roostctl tab close [--tab ID]
 //!   roostctl tab send [--tab ID] --bytes 'echo hi\n' [--raw]
 //!   roostctl tab send [--tab ID] --bytes-base64 BASE64
@@ -28,7 +28,7 @@
 //!     [--attention set|clear|preserve] [--severity info|warn|error]
 //!     [--title T] [--body B] [--detail D] [--metadata KEY=VALUE]...
 //!   roostctl project {list,create,ensure,rename,delete,reorder}
-//!   roostctl open --project NAME [--cwd …] [--title T] [--focus | --no-activate] [--hold] [-- <cmd…>]
+//!   roostctl open --project NAME [--cwd …] [--title T] [--focus | --no-activate] [--hold] [--shell] [-- <cmd…>]
 //!   roostctl palette {open,state,query,activate,dismiss}
 //!   roostctl screenshot [--out PATH] [--scale 1|2]
 //!   roostctl render-stats [--reset]
@@ -67,6 +67,9 @@
 //! with no `--socket` or `--target`, every verb but the hooks, `events`,
 //! `wait` and `tab prompt` goes to the window that owns the session
 //! instead (see [`window`]).
+
+#[macro_use]
+mod stdout;
 
 mod agent_install;
 mod cli_link;
@@ -348,10 +351,11 @@ enum Cmd {
     /// created — with or without `--json`: this is an agent verb, not a
     /// human-typed one. `--cwd` defaults to `$PWD`, for both the ensure
     /// and the open. Without `-- cmd…` the tab opens the default shell,
-    /// same as `tab open`; `--hold`, `--focus` and `--no-activate`
-    /// compose exactly as they do there — `--focus` runs a follow-up
-    /// `tab.focus` and nothing else ever does, and `--no-activate` asks
-    /// `tab.open` itself to leave the selection where it was.
+    /// same as `tab open`; `--hold`, `--shell`, `--focus` and
+    /// `--no-activate` compose exactly as they do there — `--focus` runs
+    /// a follow-up `tab.focus` and nothing else ever does, and
+    /// `--no-activate` asks `tab.open` itself to leave the selection
+    /// where it was.
     ///
     /// Refuses `busy` (exit 1) while `identify.local_backend_switch`
     /// shows a switch in progress: the project set is mid-flight, so a
@@ -384,6 +388,11 @@ enum Cmd {
         /// meaningful with a command.
         #[arg(long, default_value_t = false)]
         hold: bool,
+        /// Run the command through your interactive `$SHELL`, so it finds
+        /// what your shell's startup files put on `PATH` (mirrors `tab
+        /// open --shell`). Needs a command after `--`.
+        #[arg(long, default_value_t = false)]
+        shell: bool,
         /// Command + args to run in the tab, after `--`. Empty ⇒ the
         /// default shell.
         #[arg(last = true)]
@@ -725,7 +734,10 @@ enum TabCmd {
     /// (e.g. `roostctl tab open --project-id 1 -- htop`). Without a
     /// command the tab opens the default shell. By default the tab
     /// closes when the command exits (hold=false); `--hold` keeps it
-    /// open by dropping to an interactive shell afterward.
+    /// open by dropping to an interactive shell afterward. The command
+    /// runs as given, with Roost's environment; `--shell` runs it through
+    /// your interactive `$SHELL` instead, so what your startup files set
+    /// up (`PATH` above all) is there.
     Open {
         /// The project to open the tab in.
         #[arg(long)]
@@ -759,6 +771,12 @@ enum TabCmd {
         /// meaningful with a command after `--`.
         #[arg(long, default_value_t = false)]
         hold: bool,
+        /// Run the command through your interactive `$SHELL` (sh, bash,
+        /// zsh, dash, ksh or fish), so it finds what your shell's startup
+        /// files put on `PATH`. Without `--hold` the command replaces the
+        /// shell. Needs a command after `--`.
+        #[arg(long, default_value_t = false)]
+        shell: bool,
         /// Start the new tab where this tab's working directory is,
         /// when the server can resolve one (see `ipc.md`'s `tab.open`).
         /// Omitted ⇒ the key is absent on the wire, not `null`. A host
@@ -1063,7 +1081,10 @@ async fn main() {
             .map(|p| p.display().to_string())
     });
     let environment = Environment::from_process();
-    let code = match run(args, tab_env.as_deref(), cwd_env.as_deref(), &environment).await {
+    let code = match run(args, tab_env.as_deref(), cwd_env.as_deref(), &environment)
+        .await
+        .and_then(stdout::finish)
+    {
         Ok(code) => code,
         Err(error) => report(&error, json),
     };
@@ -1246,11 +1267,7 @@ async fn run_doctor(
     };
     let report = doctor::evaluate(&doctor::collect(selector, environment, tab).await);
     let rendered = doctor::render(&report, json, style, verbose).map_err(CliError::failed)?;
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(rendered.as_bytes())
-        .and_then(|()| stdout.flush())
-        .map_err(|e| CliError::Failed(format!("write the report: {e}")))?;
+    stdout::write(rendered.as_bytes());
     report.verdict()
 }
 
@@ -1381,7 +1398,7 @@ async fn run_on_ui(
             if json {
                 print_json(&resp)?;
             } else {
-                println!(
+                outln!(
                     "socket={}\npid={}\nactive_project={}\nactive_tab={}\nui_version={}\nproto_version={}\napp_id={}",
                     resp.socket_path,
                     resp.pid,
@@ -1410,9 +1427,9 @@ async fn run_on_ui(
                 print_json(&resp)?;
             } else {
                 for project in resp.projects {
-                    println!("project {} — {}", project.id, project.name);
+                    outln!("project {} — {}", project.id, project.name);
                     for tab in project.tabs {
-                        println!(
+                        outln!(
                             "  tab {} [{}] {} cwd={}",
                             tab.id,
                             format_state(tab.state),
@@ -1453,7 +1470,7 @@ async fn run_on_ui(
                 print_json(&resp)?;
             } else {
                 for p in resp.projects {
-                    println!(
+                    outln!(
                         "project {} — {}  cwd={}  tabs={}",
                         p.id,
                         p.name,
@@ -1470,9 +1487,10 @@ async fn run_on_ui(
             if json {
                 print_json(&resp)?;
             } else {
-                println!(
+                outln!(
                     "created project {} — {}",
-                    resp.project.id, resp.project.name
+                    resp.project.id,
+                    resp.project.name
                 );
             }
         }
@@ -1536,10 +1554,12 @@ async fn run_on_ui(
             focus,
             no_activate,
             hold,
+            shell,
             cwd_from_tab,
             here,
             argv,
         }) => {
+            let argv = wrapped_argv(argv, hold, shell)?;
             // `--here` before anything is dialled, same as a mutating
             // verb's `--tab`/`ROOST_TAB_ID` refusal: it is a pure check
             // over the target selector and the process environment.
@@ -1547,15 +1567,6 @@ async fn run_on_ui(
                 Some(here_tab(ui, tab_env).await?)
             } else {
                 cwd_from_tab
-            };
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-            // `--hold` wraps the command so a fresh interactive shell takes
-            // over when it exits (tab persists). Without it, the argv runs
-            // directly and the tab closes on exit. Empty argv ⇒ default shell.
-            let argv = if hold && !argv.is_empty() {
-                held_argv(&shell, &argv)
-            } else {
-                argv
             };
             let resp = open_tab(
                 ui,
@@ -1610,7 +1621,7 @@ async fn run_on_ui(
             } else {
                 // Print just the new tab id (matches the documented
                 // contract; script-friendly for `id=$(roostctl tab open …)`).
-                println!("{new_id}");
+                outln!("{new_id}");
             }
         }
         Cmd::Open {
@@ -1620,8 +1631,10 @@ async fn run_on_ui(
             focus,
             no_activate,
             hold,
+            shell,
             argv,
         } => {
+            let argv = wrapped_argv(argv, hold, shell)?;
             let identity = identify(ui.client().await?).await?;
             if identity.local_backend_switch.is_some() {
                 return Err(CliError::Server {
@@ -1639,15 +1652,6 @@ async fn run_on_ui(
                     },
                 )
                 .await?;
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-            // Same `--hold` composition `tab open --hold` uses — see its
-            // handler above; not duplicated as a shared helper because
-            // this is the entire use of the local `argv` binding here.
-            let argv = if hold && !argv.is_empty() {
-                held_argv(&shell, &argv)
-            } else {
-                argv
-            };
             let opened = open_tab(
                 ui,
                 TabOpenParams {
@@ -1733,7 +1737,7 @@ async fn run_on_ui(
             if json {
                 print_json(&result)?;
             } else {
-                println!("{}", result.pasted);
+                outln!("{}", result.pasted);
             }
         }
         Cmd::Tab(TabCmd::Resize { tab, cols, rows }) => {
@@ -1760,10 +1764,10 @@ async fn run_on_ui(
                 // is empty when `--scrollback` is omitted, so this is
                 // byte-identical to the pre-flag output.
                 for line in &result.scrollback_text {
-                    println!("{line}");
+                    outln!("{line}");
                 }
                 for line in &result.rows_text {
-                    println!("{line}");
+                    outln!("{line}");
                 }
             }
         }
@@ -1779,7 +1783,7 @@ async fn run_on_ui(
             if json {
                 print_json(&result)?;
             } else if let Ok(grid) = serde_json::from_value::<TabTakeSizeResult>(result) {
-                println!("{}x{}", grid.cols, grid.rows);
+                outln!("{}x{}", grid.cols, grid.rows);
             }
         }
         Cmd::Tab(TabCmd::Memory { tab }) => {
@@ -1792,9 +1796,9 @@ async fn run_on_ui(
             if json {
                 print_json(&result)?;
             } else {
-                println!("{}", memory_line("terminal", &result.terminal));
+                outln!("{}", memory_line("terminal", &result.terminal));
                 if let Some(mirror) = &result.mirror {
-                    println!("{}", memory_line("mirror", mirror));
+                    outln!("{}", memory_line("mirror", mirror));
                 }
             }
         }
@@ -1852,9 +1856,9 @@ async fn run_on_ui(
             if json {
                 print_json(&resp)?;
             } else if resp.accepted {
-                println!("{}", report::accepted_line(tab_id, &resp.tab));
+                outln!("{}", report::accepted_line(tab_id, &resp.tab));
             } else {
-                println!("{}", report::not_accepted_line(tab_id, &resp.tab));
+                outln!("{}", report::not_accepted_line(tab_id, &resp.tab));
             }
         }
         Cmd::Screenshot { out, scale } => {
@@ -1886,15 +1890,7 @@ async fn run_on_ui(
                         );
                     }
                 }
-                None => {
-                    // Raw PNG to stdout — never `println!`, which would
-                    // append a newline and corrupt the binary stream.
-                    let mut stdout = std::io::stdout().lock();
-                    stdout
-                        .write_all(&resp.png)
-                        .and_then(|()| stdout.flush())
-                        .map_err(|e| CliError::Failed(format!("write the PNG to stdout: {e}")))?;
-                }
+                None => stdout::write(&resp.png),
             }
         }
         Cmd::RenderStats { reset } => {
@@ -1912,30 +1908,30 @@ async fn run_on_ui(
                     "-".to_string()
                 }
             };
-            println!("refresh_calls    {}", stats.refresh_calls);
-            println!("refresh_nanos    {}", stats.refresh_nanos);
-            println!("rows_rebuilt     {}", stats.rows_rebuilt);
-            println!("cells_walked     {}", stats.cells_walked);
-            println!("draw_calls       {}", stats.draw_calls);
-            println!("draw_nanos       {}", stats.draw_nanos);
-            println!("fill_text_calls  {}", stats.fill_text_calls);
-            println!("view_calls       {}", stats.view_calls);
-            println!("view_nanos       {}", stats.view_nanos);
-            println!("elide_calls      {}", stats.elide_calls);
-            println!("elide_nanos      {}", stats.elide_nanos);
-            println!(
+            outln!("refresh_calls    {}", stats.refresh_calls);
+            outln!("refresh_nanos    {}", stats.refresh_nanos);
+            outln!("rows_rebuilt     {}", stats.rows_rebuilt);
+            outln!("cells_walked     {}", stats.cells_walked);
+            outln!("draw_calls       {}", stats.draw_calls);
+            outln!("draw_nanos       {}", stats.draw_nanos);
+            outln!("fill_text_calls  {}", stats.fill_text_calls);
+            outln!("view_calls       {}", stats.view_calls);
+            outln!("view_nanos       {}", stats.view_nanos);
+            outln!("elide_calls      {}", stats.elide_calls);
+            outln!("elide_nanos      {}", stats.elide_nanos);
+            outln!(
                 "ns_per_refresh   {}",
                 per(stats.refresh_nanos, stats.refresh_calls)
             );
-            println!(
+            outln!(
                 "ns_per_draw      {}",
                 per(stats.draw_nanos, stats.draw_calls)
             );
-            println!(
+            outln!(
                 "us_per_view      {}",
                 per(stats.view_nanos / 1_000, stats.view_calls)
             );
-            println!(
+            outln!(
                 "ns_per_elide     {}",
                 per(stats.elide_nanos, stats.elide_calls)
             );
@@ -1997,7 +1993,7 @@ async fn run_on_ui(
             if json {
                 print_json(&result)?;
             } else if let Some(id) = &result.selected_id {
-                println!("{id}");
+                outln!("{id}");
             }
             // Dismissed → print nothing; exit 0 either way.
         }
@@ -2124,7 +2120,7 @@ fn write_schema(out: &mut impl Write) -> Result<i32, CliError> {
 fn print_json<T: Serialize + ?Sized>(value: &T) -> Result<(), CliError> {
     let body = serde_json::to_string_pretty(value)
         .map_err(|e| CliError::Failed(format!("encode the result as JSON: {e}")))?;
-    println!("{body}");
+    outln!("{body}");
     Ok(())
 }
 
@@ -2188,10 +2184,10 @@ fn print_palette(state: &PaletteStateResult, json: bool) -> Result<(), CliError>
         return print_json(state);
     }
     if !state.open {
-        println!("palette: closed");
+        outln!("palette: closed");
         return Ok(());
     }
-    println!(
+    outln!(
         "palette: {} (query {:?}, {} rows)",
         state.frame.as_deref().unwrap_or("?"),
         state.query,
@@ -2204,8 +2200,8 @@ fn print_palette(state: &PaletteStateResult, json: bool) -> Result<(), CliError>
             ' '
         };
         match &item.subtitle {
-            Some(sub) => println!("{marker} {:<24} {}  — {}", item.id, item.title, sub),
-            None => println!("{marker} {:<24} {}", item.id, item.title),
+            Some(sub) => outln!("{marker} {:<24} {}  — {}", item.id, item.title, sub),
+            None => outln!("{marker} {:<24} {}", item.id, item.title),
         }
     }
     Ok(())
@@ -3030,6 +3026,153 @@ fn millis(span: std::time::Duration) -> u64 {
     u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// The shells `--shell` knows how to hand a command to, as the error
+/// that refuses any other one names them.
+const SUPPORTED_SHELLS: &str = "sh, bash, zsh, dash, ksh and fish";
+
+/// What `tab open` and `open` run for `-- argv`, after `--hold` and
+/// `--shell`, with the caller's `$SHELL`.
+fn wrapped_argv(argv: Vec<String>, hold: bool, shell: bool) -> Result<Vec<String>, CliError> {
+    let shell_env = std::env::var_os("SHELL");
+    let launch = launch_argv(
+        argv,
+        hold,
+        shell,
+        shell_env.as_deref(),
+        cfg!(target_os = "macos"),
+    )?;
+    if launch.fell_back {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "roostctl: warning: $SHELL is unset or empty; using /bin/sh"
+        );
+    }
+    Ok(launch.argv)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Launch {
+    argv: Vec<String>,
+    /// `$SHELL` was unset or empty and the wrapper is `/bin/sh`.
+    fell_back: bool,
+}
+
+fn launch_argv(
+    argv: Vec<String>,
+    hold: bool,
+    shell: bool,
+    shell_env: Option<&std::ffi::OsStr>,
+    is_macos: bool,
+) -> Result<Launch, CliError> {
+    if shell {
+        match argv.first() {
+            None => {
+                return Err(CliError::Usage(
+                    "`--shell` needs a command after `--`; a tab with no command already runs \
+                     your shell"
+                        .into(),
+                ))
+            }
+            Some(program) if program.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "`--shell` runs a program, and `{program}` would be read as an option"
+                )))
+            }
+            Some(_) => {}
+        }
+    }
+    if argv.is_empty() || !(hold || shell) {
+        return Ok(Launch {
+            argv,
+            fell_back: false,
+        });
+    }
+    let (user_shell, fell_back) = match shell_env {
+        None => ("/bin/sh", true),
+        Some(value) if value.is_empty() => ("/bin/sh", true),
+        Some(value) => match value.to_str() {
+            Some(value) => (value, false),
+            None => {
+                return Err(CliError::Usage(format!(
+                    "$SHELL is not valid UTF-8: {}",
+                    value.to_string_lossy()
+                )))
+            }
+        },
+    };
+    let argv = if shell {
+        shell_argv(user_shell, &argv, hold, is_macos)?
+    } else {
+        held_argv(user_shell, &argv)
+    };
+    Ok(Launch { argv, fell_back })
+}
+
+/// `--shell --hold`'s script, run with `$0` the user's shell and the
+/// command as `$@`. `set +e` keeps a startup file's `errexit` from ending
+/// the shell when the command fails. `trap : INT` keeps a Ctrl-C that ends
+/// the command from ending the shell too, which bash and zsh otherwise do,
+/// closing the tab; a trapped signal, unlike an ignored one, is back at
+/// its default in the command.
+const SHELL_HOLD_SCRIPT: &str = r#"set +e; trap : INT; "$@"; trap - INT; exec "$0" -i"#;
+
+/// `argv` run through the user's interactive shell, which reads its
+/// startup files first, with the flags a default tab's shell gets (`-l`
+/// too on macOS, where a tab is a login shell). The command reaches the
+/// shell as positional arguments, never spliced into the script, so it
+/// needs no quoting. Without `hold` the command `exec`s over the shell;
+/// with it, the shell runs the command and then `exec`s a fresh
+/// interactive shell.
+///
+/// fish has no `$0` slot: everything after its `-c` script is `$argv`,
+/// and the `--` keeps fish's own option parser off the command's words.
+/// fish abandons its script when a Ctrl-C ends the command, with no
+/// `trap` to stop it, so its hold hands the command to `/bin/sh` once
+/// fish's startup files have set the environment.
+fn shell_argv(
+    shell: &str,
+    argv: &[String],
+    hold: bool,
+    is_macos: bool,
+) -> Result<Vec<String>, CliError> {
+    if !Path::new(shell).is_absolute() {
+        return Err(CliError::Usage(format!(
+            "`--shell` needs $SHELL to be an absolute path, and it is {shell}"
+        )));
+    }
+    let name = Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let posix = match name {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => true,
+        "fish" => false,
+        _ => {
+            return Err(CliError::Usage(format!(
+                "`--shell` supports {SUPPORTED_SHELLS}, and $SHELL is {shell}"
+            )))
+        }
+    };
+    let mut out = vec![shell.to_string()];
+    if is_macos {
+        out.push("-l".into());
+    }
+    out.extend(["-i".into(), "-c".into()]);
+    match (posix, hold) {
+        (true, false) => out.extend([r#"exec "$@""#.into(), shell.to_string()]),
+        (true, true) => out.extend([SHELL_HOLD_SCRIPT.into(), shell.to_string()]),
+        (false, false) => out.extend(["exec $argv".into(), "--".into()]),
+        (false, true) => out.extend([
+            "exec /bin/sh -c $argv[1] $argv[2..]".into(),
+            "--".into(),
+            SHELL_HOLD_SCRIPT.into(),
+            shell.to_string(),
+        ]),
+    }
+    out.extend(argv.iter().cloned());
+    Ok(out)
+}
+
 /// Wrap `argv` (a command) so the tab persists after it exits (hold=true):
 /// run the command, then `exec` a fresh interactive shell. Uses the
 /// positional-args trick — `"$@"` runs the command, `"$0"` is the shell —
@@ -3244,6 +3387,469 @@ mod tests {
                 "x",        // $3
             ]
         );
+    }
+
+    fn words(argv: &[&str]) -> Vec<String> {
+        argv.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    fn os(value: &str) -> Option<&std::ffi::OsStr> {
+        Some(std::ffi::OsStr::new(value))
+    }
+
+    fn shell_launch(shell: &str, hold: bool, is_macos: bool) -> Vec<String> {
+        launch_argv(
+            words(&["claude", "--name", "a b"]),
+            hold,
+            true,
+            os(shell),
+            is_macos,
+        )
+        .expect("a supported shell")
+        .argv
+    }
+
+    #[test]
+    fn shell_hands_a_posix_shell_the_command_as_positional_arguments() {
+        for shell in [
+            "/bin/sh",
+            "/bin/bash",
+            "/usr/bin/zsh",
+            "/bin/dash",
+            "/bin/ksh",
+        ] {
+            assert_eq!(
+                shell_launch(shell, false, false),
+                words(&[
+                    shell,
+                    "-i",
+                    "-c",
+                    r#"exec "$@""#,
+                    shell,
+                    "claude",
+                    "--name",
+                    "a b"
+                ]),
+                "{shell}, Linux"
+            );
+            assert_eq!(
+                shell_launch(shell, false, true),
+                words(&[
+                    shell,
+                    "-l",
+                    "-i",
+                    "-c",
+                    r#"exec "$@""#,
+                    shell,
+                    "claude",
+                    "--name",
+                    "a b"
+                ]),
+                "{shell}, macOS"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_with_hold_runs_the_command_then_execs_a_fresh_shell() {
+        let shell = "/bin/bash";
+        let script = r#"set +e; trap : INT; "$@"; trap - INT; exec "$0" -i"#;
+        assert_eq!(
+            shell_launch(shell, true, false),
+            words(&[shell, "-i", "-c", script, shell, "claude", "--name", "a b"])
+        );
+        assert_eq!(
+            shell_launch(shell, true, true),
+            words(&[shell, "-l", "-i", "-c", script, shell, "claude", "--name", "a b"])
+        );
+    }
+
+    /// fish's documentation for `-c`: "Evaluate the specified commands
+    /// instead of reading from the commandline, passing additional
+    /// positional arguments through `$argv`." There is no `$0` slot, so
+    /// the command's first word is `$argv[1]` without `--hold`; with it,
+    /// `$argv[1]` is `/bin/sh`'s hold script and `$argv[2]` is fish.
+    #[test]
+    fn shell_hands_fish_the_command_as_argv() {
+        let fish = "/usr/local/bin/fish";
+        let script = r#"set +e; trap : INT; "$@"; trap - INT; exec "$0" -i"#;
+        let hold = "exec /bin/sh -c $argv[1] $argv[2..]";
+        assert_eq!(
+            shell_launch(fish, false, false),
+            words(&[
+                fish,
+                "-i",
+                "-c",
+                "exec $argv",
+                "--",
+                "claude",
+                "--name",
+                "a b"
+            ])
+        );
+        assert_eq!(
+            shell_launch(fish, false, true),
+            words(&[
+                fish,
+                "-l",
+                "-i",
+                "-c",
+                "exec $argv",
+                "--",
+                "claude",
+                "--name",
+                "a b"
+            ])
+        );
+        assert_eq!(
+            shell_launch(fish, true, false),
+            words(&[fish, "-i", "-c", hold, "--", script, fish, "claude", "--name", "a b"])
+        );
+        assert_eq!(
+            shell_launch(fish, true, true),
+            words(&[fish, "-l", "-i", "-c", hold, "--", script, fish, "claude", "--name", "a b"])
+        );
+    }
+
+    #[test]
+    fn shell_refuses_a_shell_it_cannot_hand_a_command_to() {
+        for shell in [
+            "/bin/csh",
+            "/bin/tcsh",
+            "/usr/bin/nu",
+            "/usr/bin/xonsh",
+            "/opt/bash5",
+        ] {
+            let error = launch_argv(words(&["x"]), false, true, os(shell), false)
+                .expect_err("an unsupported shell");
+            assert_eq!(error.exit_code(), 2, "{error:?}");
+            assert_eq!(
+                error.message(),
+                format!(
+                    "`--shell` supports sh, bash, zsh, dash, ksh and fish, and $SHELL is {shell}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn shell_refuses_a_relative_shell_path() {
+        for shell in ["bash", "bin/zsh", "./fish"] {
+            let error = launch_argv(words(&["x"]), true, true, os(shell), false)
+                .expect_err("a relative $SHELL");
+            assert_eq!(error.code(), "usage", "{error:?}");
+            assert!(error.message().contains("absolute path"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_shell_that_is_not_utf8_is_a_usage_error_not_an_unset_one() {
+        use std::os::unix::ffi::OsStrExt;
+        let shell = std::ffi::OsStr::from_bytes(b"/bin/\xffsh");
+        for (hold, through_shell) in [(false, true), (true, false), (true, true)] {
+            let error = launch_argv(words(&["x"]), hold, through_shell, Some(shell), false)
+                .expect_err("a non-UTF-8 $SHELL");
+            assert_eq!(error.code(), "usage", "{error:?}");
+            assert!(error.message().contains("not valid UTF-8"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn shell_refuses_a_program_that_reads_as_an_option() {
+        for shell in [
+            "/bin/bash",
+            "/bin/zsh",
+            "/bin/ksh",
+            "/bin/dash",
+            "/usr/bin/fish",
+        ] {
+            for hold in [false, true] {
+                let error = launch_argv(words(&["-c", "foo"]), hold, true, os(shell), false)
+                    .expect_err("a leading -");
+                assert_eq!(error.code(), "usage", "{shell}: {error:?}");
+                assert!(error.message().contains("`-c`"), "{error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shell_without_a_command_is_a_usage_error() {
+        let error =
+            launch_argv(Vec::new(), true, true, os("/bin/bash"), false).expect_err("no command");
+        assert_eq!(error.code(), "usage");
+        assert!(
+            error.message().contains("needs a command after `--`"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_unset_or_empty_shell_falls_back_to_bin_sh_and_says_so() {
+        for shell_env in [None, os("")] {
+            let shell = launch_argv(words(&["make"]), false, true, shell_env, false).unwrap();
+            assert!(shell.fell_back);
+            assert_eq!(
+                shell.argv,
+                words(&["/bin/sh", "-i", "-c", r#"exec "$@""#, "/bin/sh", "make"])
+            );
+            let hold = launch_argv(words(&["make"]), true, false, shell_env, false).unwrap();
+            assert!(hold.fell_back);
+            assert_eq!(hold.argv, held_argv("/bin/sh", &words(&["make"])));
+        }
+    }
+
+    #[test]
+    fn a_command_given_as_is_reads_no_shell() {
+        for (argv, hold) in [
+            (words(&["htop"]), false),
+            (Vec::new(), true),
+            (Vec::new(), false),
+        ] {
+            assert_eq!(
+                launch_argv(argv.clone(), hold, false, None, false),
+                Ok(Launch {
+                    argv,
+                    fell_back: false
+                })
+            );
+        }
+        assert_eq!(
+            launch_argv(words(&["make"]), true, false, os("/bin/zsh"), true)
+                .unwrap()
+                .argv,
+            held_argv("/bin/zsh", &words(&["make"]))
+        );
+    }
+
+    /// `--shell`'s argv run by real shells: a throwaway `HOME` whose
+    /// startup file (`.bashrc`, `.zshrc`, dash's `$ENV`, fish's
+    /// `config.fish`) is the only thing that puts `bin` on `PATH`, and a
+    /// probe in `bin` that records its arguments, NUL-terminated, then
+    /// exits 7. Every startup-file run and probe run appends a line to
+    /// `log`, so the order shows. A shell that is not installed is skipped;
+    /// fish is the one on `PATH`, or `$ROOST_TEST_FISH`. Linux's flags
+    /// everywhere: macOS's `-l` reads login files instead, and the argv
+    /// tests above pin it.
+    ///
+    /// Each shell starts in a session of its own through `setsid(1)` where
+    /// there is one: an interactive shell takes over its controlling
+    /// terminal, which would stop a suite run from a terminal with
+    /// SIGTTIN. Without `setsid(1)` (macOS) it is spawned directly.
+    mod through_a_real_shell {
+        use super::*;
+        use std::process::{Command, ExitStatus, Stdio};
+        use std::time::Instant;
+
+        const ARGS: [&str; 9] = [
+            "two words",
+            "it's",
+            r#"say "hi""#,
+            "$HOME",
+            r"back\slash",
+            "line\nbreak",
+            "*",
+            "",
+            "--version",
+        ];
+
+        const SETSID: &str = "/usr/bin/setsid";
+
+        struct World {
+            _scratch: tempfile::TempDir,
+            home: PathBuf,
+            log: PathBuf,
+            args: PathBuf,
+        }
+
+        impl World {
+            /// `errexit`: the POSIX startup files also `set -e`.
+            fn new(errexit: bool) -> Self {
+                let scratch = tempfile::tempdir().expect("scratch");
+                let root = scratch.path().to_path_buf();
+                let home = root.join("home");
+                let bin = root.join("bin");
+                let log = root.join("log");
+                let args = root.join("args");
+                let fish_config = home.join(".config").join("fish");
+                std::fs::create_dir_all(&fish_config).expect("home");
+                std::fs::create_dir_all(&bin).expect("bin");
+                let rc = format!(
+                    "{}PATH='{}':\"$PATH\"; export PATH\necho rc >> '{}'\n",
+                    if errexit { "set -e\n" } else { "" },
+                    bin.display(),
+                    log.display()
+                );
+                for name in [".bashrc", ".zshrc", ".shrc"] {
+                    std::fs::write(home.join(name), &rc).expect("startup file");
+                }
+                std::fs::write(
+                    fish_config.join("config.fish"),
+                    format!(
+                        "set -gx PATH '{}' $PATH\necho rc >> '{}'\n",
+                        bin.display(),
+                        log.display()
+                    ),
+                )
+                .expect("config.fish");
+                let probe = bin.join("roost-shell-probe");
+                std::fs::write(
+                    &probe,
+                    format!(
+                        "#!/bin/sh\necho probe >> '{}'\nprintf '%s\\0' \"$@\" > '{}'\nexit 7\n",
+                        log.display(),
+                        args.display()
+                    ),
+                )
+                .expect("probe");
+                let mut mode = std::fs::metadata(&probe).expect("probe").permissions();
+                std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+                std::fs::set_permissions(&probe, mode).expect("chmod");
+                World {
+                    _scratch: scratch,
+                    home,
+                    log,
+                    args,
+                }
+            }
+
+            fn run(&self, argv: &[String]) -> ExitStatus {
+                let mut command = if Path::new(SETSID).is_file() {
+                    let mut command = Command::new(SETSID);
+                    command.arg("--wait").args(argv);
+                    command
+                } else {
+                    let mut command = Command::new(&argv[0]);
+                    command.args(&argv[1..]);
+                    command
+                };
+                let mut child = command
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", &self.home)
+                    .env("ENV", self.home.join(".shrc"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn the shell");
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    if let Some(status) = child.try_wait().expect("poll the shell") {
+                        return status;
+                    }
+                    if Instant::now() > deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("{argv:?} still running after 30 s");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+
+            fn log(&self) -> String {
+                std::fs::read_to_string(&self.log).unwrap_or_default()
+            }
+
+            fn args(&self) -> Vec<String> {
+                let bytes = std::fs::read(&self.args).expect("the probe ran");
+                let text = String::from_utf8(bytes).expect("UTF-8 arguments");
+                let mut records: Vec<String> = text.split('\0').map(str::to_string).collect();
+                assert_eq!(
+                    records.pop().as_deref(),
+                    Some(""),
+                    "NUL-terminated: {text:?}"
+                );
+                records
+            }
+        }
+
+        fn installed(name: &str) -> Option<String> {
+            if name == "fish" {
+                if let Some(fish) = std::env::var_os("ROOST_TEST_FISH") {
+                    return Some(fish.to_string_lossy().into_owned());
+                }
+            }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            ["/bin", "/usr/bin"]
+                .iter()
+                .map(PathBuf::from)
+                .chain(std::env::split_paths(&path))
+                .map(|dir| dir.join(name))
+                .find(|path| path.is_absolute() && path.is_file())
+                .map(|path| path.display().to_string())
+        }
+
+        fn probe_argv(shell: &str, hold: bool) -> Vec<String> {
+            let mut argv = words(&["roost-shell-probe"]);
+            argv.extend(words(&ARGS));
+            launch_argv(argv, hold, true, os(shell), false)
+                .expect("a supported shell")
+                .argv
+        }
+
+        fn runs_the_command_found_through_the_startup_file(name: &str) {
+            let Some(shell) = installed(name) else {
+                eprintln!("skipped: no {name} installed");
+                return;
+            };
+            let world = World::new(false);
+            let status = world.run(&probe_argv(&shell, false));
+            assert_eq!(
+                world.log(),
+                "rc\nprobe\n",
+                "{name}: rc once, then the command"
+            );
+            assert_eq!(world.args(), words(&ARGS), "{name}");
+            assert_eq!(
+                status.code(),
+                Some(7),
+                "{name}: the command's own exit status"
+            );
+        }
+
+        fn with_hold_runs_the_command_then_a_fresh_interactive_shell(name: &str, errexit: bool) {
+            let Some(shell) = installed(name) else {
+                eprintln!("skipped: no {name} installed");
+                return;
+            };
+            let world = World::new(errexit);
+            world.run(&probe_argv(&shell, true));
+            assert_eq!(
+                world.log(),
+                "rc\nprobe\nrc\n",
+                "{name} (errexit {errexit}): the command ran despite exiting 7, then a new \
+                 interactive shell read its startup file (and stdin's EOF ended it)"
+            );
+            assert_eq!(world.args(), words(&ARGS), "{name}");
+        }
+
+        fn every_case(name: &str) {
+            runs_the_command_found_through_the_startup_file(name);
+            with_hold_runs_the_command_then_a_fresh_interactive_shell(name, false);
+            if name != "fish" {
+                with_hold_runs_the_command_then_a_fresh_interactive_shell(name, true);
+            }
+        }
+
+        #[test]
+        fn bash() {
+            every_case("bash");
+        }
+
+        #[test]
+        fn zsh() {
+            every_case("zsh");
+        }
+
+        #[test]
+        fn dash() {
+            every_case("dash");
+        }
+
+        #[test]
+        fn fish() {
+            every_case("fish");
+        }
     }
 
     #[test]
@@ -5800,10 +6406,15 @@ mod tests {
         let argv: Vec<String> = serde_json::from_value(opened.1["argv"].clone()).unwrap();
         assert_eq!(
             argv,
-            held_argv(
-                &std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
-                &["make".to_string(), "test".to_string()]
+            launch_argv(
+                vec!["make".to_string(), "test".to_string()],
+                true,
+                false,
+                std::env::var_os("SHELL").as_deref(),
+                cfg!(target_os = "macos"),
             )
+            .unwrap()
+            .argv
         );
     }
 

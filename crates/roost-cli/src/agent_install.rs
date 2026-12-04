@@ -147,7 +147,7 @@ pub fn run(cmd: &AgentCmd, json: bool) -> Result<i32, CliError> {
                 if json {
                     eprintln!("{note}");
                 } else {
-                    println!("{note}");
+                    outln!("{note}");
                 }
             }
             Ok(code)
@@ -218,10 +218,10 @@ fn ensure_after_retire(
             if json {
                 let mut body = outcome_json(&Outcome::default());
                 body["retire"] = retire_json(retired);
-                println!("{body}");
+                outln!("{body}");
                 eprintln!("{note}");
             } else {
-                println!("{note}");
+                outln!("{note}");
             }
             return Ok(i32::from(retire_failed(retired)));
         }
@@ -232,7 +232,7 @@ fn ensure_after_retire(
             // The retire has already run and may have changed files and
             // made backups; a script still gets that record.
             if json {
-                println!("{}", serde_json::json!({ "retire": retire_json(retired) }));
+                outln!("{}", serde_json::json!({ "retire": retire_json(retired) }));
             }
             return Err(CliError::Failed(format!("agent: {error}")));
         }
@@ -240,7 +240,7 @@ fn ensure_after_retire(
     if json {
         let mut body = outcome_json(&outcome);
         body["retire"] = retire_json(retired);
-        println!("{body}");
+        outln!("{body}");
     } else {
         print_outcome(&outcome);
     }
@@ -282,26 +282,26 @@ fn retire_json(retired: &RetireOutcome) -> serde_json::Value {
 
 fn print_retire(retired: &RetireOutcome) {
     if retired.deferred {
-        println!("retire: waiting for an older roost-session on this machine");
+        outln!("retire: waiting for an older roost-session on this machine");
     }
     if !retired.retired.is_empty() {
-        println!(
+        outln!(
             "retired file entries (backup in ~/.config/roost/agent-backups): {}",
             names(&retired.retired).join(", ")
         );
     }
     for (agent, leftover) in &retired.leftovers {
-        println!(
+        outln!(
             "left in place: {} {}",
             agent.source(),
             leftover_line(leftover)
         );
     }
     for error in &retired.errors {
-        println!("retire error: {}: {}", error.agent.source(), error.error);
+        outln!("retire error: {}: {}", error.agent.source(), error.error);
     }
     if let Some(error) = &retired.key_error {
-        println!("retire error: {error}");
+        outln!("retire error: {error}");
     }
 }
 
@@ -349,7 +349,7 @@ pub async fn run_over_ipc(
     let result: AgentSetHooksResult = ui.call(ops::AGENT_SET_HOOKS, params).await?;
     if json {
         let body = serde_json::to_string(&result).map_err(CliError::failed)?;
-        println!("{body}");
+        outln!("{body}");
     } else {
         print_set_result(&result);
     }
@@ -370,7 +370,7 @@ pub async fn run_over_ipc(
 /// `agent.set_hooks`'s reply in [`print_outcome`]'s shape, plus the two
 /// things only this op has: where the key landed, and one line per host.
 fn print_set_result(result: &AgentSetHooksResult) {
-    println!("config: {}", result.config_path);
+    outln!("config: {}", result.config_path);
     print_wire_outcome(&result.local);
     for entry in &result.hosts {
         match entry {
@@ -389,15 +389,15 @@ fn print_set_result(result: &AgentSetHooksResult) {
                     // reporting that as "current" is how somebody
                     // concludes a host is wired when it is not.
                     if result.skipped.is_empty() {
-                        println!("on {host}: already current");
+                        outln!("on {host}: already current");
                     } else {
-                        println!("on {host}: nothing wired");
+                        outln!("on {host}: nothing wired");
                     }
                 } else {
-                    println!("on {host}: {}", changed.join(", "));
+                    outln!("on {host}: {}", changed.join(", "));
                 }
                 for skip in &result.skipped {
-                    println!("on {host}: skipped {}: {}", skip.agent, skip.reason);
+                    outln!("on {host}: skipped {}: {}", skip.agent, skip.reason);
                 }
                 for failure in &result.errors {
                     eprintln!("on {host}: error {}: {}", failure.agent, failure.error);
@@ -421,17 +421,17 @@ fn print_wire_outcome(outcome: &AgentHooksOutcome) {
         ("removed", &outcome.removed),
     ] {
         if !agents.is_empty() {
-            println!("{label}: {}", agents.join(", "));
+            outln!("{label}: {}", agents.join(", "));
         }
     }
     for skip in &outcome.skipped {
-        println!("skipped {}: {}", skip.agent, skip.reason);
+        outln!("skipped {}: {}", skip.agent, skip.reason);
     }
     for error in &outcome.errors {
         eprintln!("error {}: {}", error.agent, error.error);
     }
     if outcome.wired.is_empty() && outcome.refreshed.is_empty() && outcome.removed.is_empty() {
-        println!("nothing to do");
+        outln!("nothing to do");
     }
 }
 
@@ -520,7 +520,7 @@ fn report(
 ) -> Result<i32, CliError> {
     let outcome = outcome.map_err(|e| CliError::Failed(format!("agent: {e}")))?;
     if json {
-        println!("{}", outcome_json(&outcome));
+        outln!("{}", outcome_json(&outcome));
     } else {
         print_outcome(&outcome);
     }
@@ -571,14 +571,14 @@ fn print_outcome(outcome: &Outcome) {
         ("removed", &outcome.removed),
     ] {
         if !agents.is_empty() {
-            println!("{label}: {}", names(agents).join(", "));
+            outln!("{label}: {}", names(agents).join(", "));
         }
     }
     for (agent, reason) in skip_pairs(&outcome.skipped) {
-        println!("skipped {agent}: {reason}");
+        outln!("skipped {agent}: {reason}");
     }
     for warning in &outcome.warnings {
-        println!("warning {}: {}", warning.agent.source(), warning.warning);
+        outln!("warning {}: {}", warning.agent.source(), warning.warning);
     }
     for error in &outcome.errors {
         eprintln!("error {}: {}", error.agent.source(), error.error);
@@ -588,7 +588,7 @@ fn print_outcome(outcome: &Outcome) {
         && outcome.removed.is_empty()
         && outcome.current.is_empty()
     {
-        println!("nothing to do");
+        outln!("nothing to do");
     }
 }
 
@@ -640,28 +640,28 @@ fn print_status(rows: &[Status], unknown: &[String], policy: Option<&ClaudePolic
                     .map(|name| serde_json::json!({"agent": name, "unknown_to_this_build": true})),
             )
             .collect();
-        println!("{}", serde_json::Value::Array(body));
+        outln!("{}", serde_json::Value::Array(body));
         return;
     }
 
     for row in rows {
-        println!("{:<9} {}", row.agent.source(), status_line(row, blocked));
+        outln!("{:<9} {}", row.agent.source(), status_line(row, blocked));
         if let (Agent::Claude, Some(ClaudePolicy::Blocked(why) | ClaudePolicy::Unknown(why))) =
             (row.agent, policy)
         {
-            println!("          plugin policy: {why}");
+            outln!("          plugin policy: {why}");
         }
         if let Some(reason) = &row.skipped {
             if row.present {
-                println!("          skipped: {reason}");
+                outln!("          skipped: {reason}");
             }
         }
         for warning in &row.warnings {
-            println!("          warning: {warning}");
+            outln!("          warning: {warning}");
         }
         if let Some(retired) = &row.retired {
             if !retired.changed.is_empty() {
-                println!(
+                outln!(
                     "          retired v{} at {}; backups: {}",
                     retired.version,
                     retired.at,
@@ -669,14 +669,14 @@ fn print_status(rows: &[Status], unknown: &[String], policy: Option<&ClaudePolic
                 );
             }
             for leftover in &retired.leftovers {
-                println!(
+                outln!(
                     "          left in place: {}; remove it by hand if Roost added it",
                     leftover_line(leftover)
                 );
             }
         }
         if row.came_back {
-            println!(
+            outln!(
                 "          an entry came back after the retire (synced from an older Roost?); \
                  `roostctl agent uninstall {}` removes it",
                 row.agent.source()
@@ -684,7 +684,7 @@ fn print_status(rows: &[Status], unknown: &[String], policy: Option<&ClaudePolic
         }
     }
     for name in unknown {
-        println!("{name:<9} unknown to this build");
+        outln!("{name:<9} unknown to this build");
     }
 }
 

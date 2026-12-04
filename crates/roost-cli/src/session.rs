@@ -216,7 +216,7 @@ async fn start(json: bool) -> Result<i32, CliError> {
         }))?;
         return Ok(0);
     }
-    println!("{outcome}");
+    outln!("{outcome}");
     print_identity(&identity, &socket);
     if let Some(pid) = pid {
         // Deliberately not `pid=`. The confirmation above asks the
@@ -225,7 +225,7 @@ async fn start(json: bool) -> Result<i32, CliError> {
         // number to the session just identified. Under a stop/start
         // race they can genuinely be two processes; the name says whose
         // word it is so a reader is never misled into pairing them.
-        println!("launcher_reported_pid={pid}");
+        outln!("launcher_reported_pid={pid}");
     }
     Ok(0)
 }
@@ -251,12 +251,12 @@ async fn stop(json: bool) -> Result<i32, CliError> {
             }))?;
             return Ok(0);
         }
-        println!("not running (no session at {})", socket.display());
+        outln!("not running (no session at {})", socket.display());
         return Ok(0);
     };
 
     if !json {
-        println!("stopping session {}", report.identity.session_id);
+        outln!("stopping session {}", report.identity.session_id);
         print_reap_report(&report.reap);
     }
 
@@ -277,7 +277,7 @@ async fn stop(json: bool) -> Result<i32, CliError> {
         }))?;
         return Ok(0);
     }
-    println!("stopped");
+    outln!("stopped");
     Ok(0)
 }
 
@@ -329,7 +329,7 @@ async fn stop_old_path_among(
                     "reap": null,
                 }))?;
             } else {
-                println!("not running (no session at {})", socket.display());
+                outln!("not running (no session at {})", socket.display());
             }
             return Ok(0);
         }
@@ -346,7 +346,7 @@ async fn stop_old_path_among(
     };
 
     if !json {
-        println!("stopping session {session_id} at {}", socket.display());
+        outln!("stopping session {session_id} at {}", socket.display());
     }
     let report = match stop_session_if(socket, Some(&session_id), scaled(STOP_CALL_TIMEOUT))
         .await
@@ -361,7 +361,7 @@ async fn stop_old_path_among(
                     "reap": null,
                 }))?;
             } else {
-                println!("stopped (it went away first)");
+                outln!("stopped (it went away first)");
             }
             return Ok(0);
         }
@@ -386,12 +386,12 @@ async fn stop_old_path_among(
         }))?;
         return Ok(0);
     }
-    println!("stopped");
+    outln!("stopped");
     Ok(0)
 }
 
 fn print_reap_report(report: &SessionStopResult) {
-    println!(
+    outln!(
         "reaped={} killed={} abandoned={}",
         report.reaped.len(),
         report.killed.len(),
@@ -403,7 +403,7 @@ fn print_reap_report(report: &SessionStopResult) {
         ("abandoned", &report.abandoned),
     ] {
         if !ids.is_empty() {
-            println!("  {label}: {}", join_ids(ids));
+            outln!("  {label}: {}", join_ids(ids));
         }
     }
 }
@@ -430,7 +430,7 @@ async fn status(json: bool) -> Result<i32, CliError> {
         if json {
             crate::print_json(&report)?;
         } else {
-            println!("not running (no session at {})", socket.display());
+            outln!("not running (no session at {})", socket.display());
             print_old_paths(&old);
         }
         return Err(error);
@@ -468,7 +468,7 @@ async fn status(json: bool) -> Result<i32, CliError> {
         return Ok(0);
     }
     print_identity(&identity, &socket);
-    println!("projects={}\ntabs={tabs}", list.projects.len());
+    outln!("projects={}\ntabs={tabs}", list.projects.len());
     print_old_paths(&old);
     Ok(0)
 }
@@ -497,7 +497,7 @@ fn not_running_report(socket: &Path, old: &[OldSession]) -> (serde_json::Value, 
 
 fn print_old_paths(old: &[OldSession]) {
     for old in old {
-        println!("running at an old path: {}", old.describe());
+        outln!("running at an old path: {}", old.describe());
     }
 }
 
@@ -526,7 +526,7 @@ fn old_paths_json(old: &[OldSession]) -> serde_json::Value {
 /// Everything here comes from the session that answered on the socket —
 /// the only authority on what is running.
 fn print_identity(identity: &SessionIdentify, socket: &Path) {
-    println!(
+    outln!(
         "session_id={}\nsocket={}\nstarted_at={}\nversion={}\nsession_protocol={}",
         identity.session_id,
         socket.display(),

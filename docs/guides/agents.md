@@ -184,6 +184,7 @@ an agent that speaks it is heard the moment it starts.
 | Grok CLI (1.0.70 or later) | yes | `grok` (1.0.77 or later), `grok-build` before |
 | crush | yes | `crush` |
 | pi | yes | `pi` |
+| Antigravity CLI | yes | `antigravity` |
 | cursor-agent, OpenCode (1.19) | no — hooks only | |
 
 What it gives you, beside the hooks:
@@ -192,9 +193,9 @@ What it gives you, beside the hooks:
   agents palette: `Waiting · approve Bash: npm test`, `Working ·
   reading src/`, `Failed · <reason>`.
 - **Agents without hooks get a row.** A tab whose only signal is a
-  program-status record — crush, pi, or a Claude Code you declined hook
-  wiring for — is listed in the Agents panel under the agent's name
-  (Crush, Pi, Claude Code) and the tab's title.
+  program-status record — crush, pi, Antigravity, or a Claude Code you
+  declined hook wiring for — is listed in the Agents panel under the
+  agent's name (Crush, Pi, Antigravity, Claude Code) and the tab's title.
 - **Interrupts and exits land.** Hooks have no interrupt event; an
   agent that reports `idle` on Esc, or `clear` on exit, settles the tab
   at once.

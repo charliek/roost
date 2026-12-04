@@ -19,8 +19,10 @@ look bundled to AppKit too.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -29,6 +31,7 @@ from pathlib import Path
 
 import pytest
 import ui
+import util
 from client import Roost, RoostError
 
 # Each value in 50-character pieces, `@@name+piece@@` per row, so no row
@@ -96,6 +99,55 @@ def test_a_bare_roostctl_in_a_tab_is_this_roosts(roost, project):
     sibling = ui.rust_binary_path("iced")[0].parent / "roostctl"
     if os.access(sibling, os.X_OK):
         assert found["env"] == os.path.realpath(sibling), found
+
+
+def test_open_shell_finds_the_command_through_the_shells_startup(roost, target):
+    """`open --shell --hold`: the command is found on a `PATH` only the
+    shell's startup sets, its arguments arrive as words, and the tab then
+    holds an interactive shell. `$SHELL` is a stand-in `sh` that plays the
+    startup file and runs `/bin/sh` over a throwaway `HOME`, so no startup
+    file of the runner's is read."""
+    root = Path(tempfile.mkdtemp(prefix="roost-sh-", dir="/tmp"))
+    project = None
+    try:
+        (root / "home").mkdir()
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        probe = bin_dir / "roost-shell-probe"
+        probe.write_text("#!/bin/sh\nprintf '@@probe:%s|%s@@\\n' \"$1\" \"$2\"\n")
+        shell = root / "sh"
+        shell.write_text(
+            "#!/bin/sh\n"
+            "unset ENV\n"
+            f"HOME={shlex.quote(str(root / 'home'))}\n"
+            f"PATH={shlex.quote(str(bin_dir))}:$PATH\n"
+            "PS1='held> '\n"
+            "export HOME PATH PS1\n"
+            'exec /bin/sh "$@"\n'
+        )
+        for script in (probe, shell):
+            script.chmod(0o755)
+
+        reply = util.explicit_roostctl(
+            "--socket", str(ui.socket_path(target)),
+            "open", "--project", f"sh-{uuid.uuid4().hex[:6]}", "--cwd", "/tmp",
+            "--shell", "--hold", "--", "roost-shell-probe", "two words", "it's",
+            env={"HOME": str(Path.home()), "SHELL": str(shell)},
+        )
+        assert reply.returncode == 0, (reply.returncode, reply.stdout, reply.stderr)
+        opened = json.loads(reply.stdout)
+        project = int(opened["project"]["id"])
+        tab = int(opened["tab"]["id"])
+
+        roost.wait_text(tab, "@@probe:two words|it's@@", timeout=15.0)
+        roost.wait_text(tab, "held>", timeout=15.0)
+        roost.send(tab, "echo held-$((6*7))\r")
+        roost.wait_text(tab, "held-42", timeout=15.0)
+    finally:
+        if project is not None:
+            with contextlib.suppress(Exception):
+                roost.delete_project(project)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

@@ -2156,6 +2156,7 @@ mod tests {
             ("opencode", "OpenCode"),
             ("crush", "Crush"),
             ("pi", "Pi"),
+            ("antigravity", "Antigravity"),
             ("my-tool", "my-tool"),
         ] {
             assert_eq!(

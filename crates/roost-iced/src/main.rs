@@ -415,7 +415,60 @@ const PACKAGED: bool = cfg!(feature = "linux-package");
 const PACKAGED_PLATFORM: bool = cfg!(target_os = "linux");
 const HOST_MACOS: bool = cfg!(target_os = "macos");
 
+#[derive(Debug, PartialEq, Eq)]
+enum Standalone {
+    Version,
+    Help,
+}
+
+const HELP: &str = "\
+Roost is a desktop app: run `roost` to open its window.
+To drive a running Roost from a terminal or a script, use `roostctl`
+(`roostctl --help`).
+
+Usage: roost [-h | --help | -V | --version]
+
+  -h, --help     Print this help
+  -V, --version  Print the version
+";
+
+/// A flag that answers on its own when it is the whole command line.
+/// Anything else, a file from the desktop entry's `%F` included, starts
+/// the app as before.
+fn standalone_flag(args: &[std::ffi::OsString]) -> Option<Standalone> {
+    let [only] = args else {
+        return None;
+    };
+    match only.to_str()? {
+        "--version" | "-V" => Some(Standalone::Version),
+        "--help" | "-h" => Some(Standalone::Help),
+        _ => None,
+    }
+}
+
+fn print_standalone(flag: &Standalone) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let text = match flag {
+        Standalone::Version => format!("roost {}\n", env!("CARGO_PKG_VERSION")),
+        Standalone::Help => HELP.to_string(),
+    };
+    let mut stdout = std::io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    // First, so `roost --version` answers with no display, no log
+    // directory and no running instance in the way.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(flag) = standalone_flag(&args) {
+        return print_standalone(&flag);
+    }
     #[cfg(target_os = "macos")]
     macos::menu::suppress_appkit_full_screen_item();
     let bundle_id = main_bundle_identifier();
@@ -1480,6 +1533,21 @@ mod tests {
     use iced::advanced::subscription;
     use iced::keyboard::key::{Code, Physical};
     use iced::keyboard::Location;
+
+    #[test]
+    fn only_a_lone_version_or_help_flag_answers_on_its_own() {
+        let flag = |args: &[&str]| {
+            let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            standalone_flag(&args)
+        };
+        assert_eq!(flag(&[]), None);
+        assert_eq!(flag(&["--version"]), Some(Standalone::Version));
+        assert_eq!(flag(&["-V"]), Some(Standalone::Version));
+        assert_eq!(flag(&["--help"]), Some(Standalone::Help));
+        assert_eq!(flag(&["-h"]), Some(Standalone::Help));
+        assert_eq!(flag(&["file.txt"]), None);
+        assert_eq!(flag(&["--version", "x"]), None);
+    }
 
     #[test]
     fn linux_starts_only_with_a_non_empty_x11_or_wayland_variable() {

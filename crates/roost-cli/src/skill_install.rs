@@ -122,12 +122,7 @@ pub fn run(args: &Args, json: bool) -> Result<i32, CliError> {
     } else {
         describe(&installed)
     };
-    let mut out = io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
-        Err(e) => return Err(CliError::Failed(format!("write the result: {e}"))),
-    }
+    crate::stdout::write(text.as_bytes());
     if let (false, Some(note)) = (json, &installed.note) {
         let _ = writeln!(io::stderr().lock(), "roostctl: note: {note}");
     }

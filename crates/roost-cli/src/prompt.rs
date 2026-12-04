@@ -126,7 +126,7 @@ pub(crate) async fn run(
     if json {
         crate::print_json(&done.json())?;
     } else {
-        println!("{}", done.line());
+        outln!("{}", done.line());
     }
     Ok(0)
 }

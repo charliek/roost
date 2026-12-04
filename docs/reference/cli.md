@@ -426,6 +426,7 @@ Tab lifecycle and I/O for automation. `tab close`, `tab send` and `tab resize` a
 roostctl tab open --project-id 1 --cwd ~/projects/roost
 roostctl tab open --project-id 1 -- htop                       # run a command in the tab
 roostctl tab open --project-id 1 --hold -- make test           # keep the tab open after it exits
+roostctl tab open --project-id 1 --shell -- claude --name a      # through your shell's startup files
 roostctl tab open --project-id 1 --after-tab 5 --focus -- vim   # next to tab 5, then focus it
 roostctl tab open --project-id 1 --no-activate -- make test     # open it without selecting it
 roostctl tab open --project-id 1 --cwd-from-tab 5 -- vim         # start where tab 5's cwd is
@@ -444,12 +445,79 @@ roostctl tab dump --tab 5 --scrollback 200   # 200 rows of history, then the vie
 | Flag | Effect |
 |---|---|
 | `-- <cmd…>` | Run this command in the tab. The tab **closes when the command exits** (hold=false) — standard terminal behavior. |
-| `--hold` | Keep the tab open after the command exits, dropping to an interactive shell (mirrors `command = … hold=true`). Only meaningful with a command. |
+| `--hold` | Keep the tab open after the command exits, dropping to an interactive `$SHELL` (mirrors `command = … hold=true`). Only meaningful with a command. With `$SHELL` unset or empty it is `/bin/sh`, and a warning on stderr says so. |
+| `--shell` | Run the command through your interactive `$SHELL`, so it gets the environment your shell's startup files set — see [below](#the-shell-flag). Needs a command; composes with `--hold`. |
 | `--after-tab <id>` | Place the new tab immediately after that tab (same project) instead of at the end. Best-effort: if that tab is gone by the time the reorder lands, the new tab stays at the end. |
 | `--focus` | Focus (activate) the new tab after opening. Under `local-backend = session` the focus waits, on the UI socket, for the window to list the new tab rather than answering `not-found` — from inside a session tab too, which [dials the window](#inside-a-session-tab). |
 | `--no-activate` | Open the tab without selecting it: the active project and tab stay where they were (`tab.open`'s `activate: false`). Without it, opening a tab selects it. Refused beside `--focus` (exit 2 `usage`). A server that predates the field — `Roost.app` through v0.0.20 among them — answers `unknown-field`, which is reported verbatim; nothing retries without the flag. |
 | `--cwd-from-tab <id>` | Start the new tab where that tab's working directory is, when the server can resolve one (`tab.open`'s `cwd_from_tab`; see [ipc.md](ipc.md)). Omitted ⇒ the field is absent on the wire, not sent as `null`. A host tab (`h<host>.<id>`) is refused: `cwd_from_tab` never crosses a host. A server that predates the field answers `unknown-field`, same as `--no-activate`. Refused beside `--here`. |
 | `--here` | `--cwd-from-tab $ROOST_TAB_ID`: start where the calling tab already is. Only accepted with no explicit `--socket`/`--target` naming another target — `$ROOST_TAB_ID` is otherwise not necessarily this call's own id space — including from inside a session tab, which still [dials the window](#inside-a-session-tab) that owns it. Anything else is exit 2 `usage`. Refused beside `--cwd-from-tab`. |
+
+### The `--shell` flag
+
+Without `--shell`, `-- <cmd…>` runs exactly as given, with the
+environment Roost itself has and no shell startup file read. A Roost
+started at login usually lacks the `PATH` entries your `~/.zshrc` or
+`~/.bashrc` add, so `-- claude` finds no `claude`. `--shell` runs the
+command through your interactive shell instead, started as a new tab's
+shell is (`-i`, and `-l -i` on macOS, where a tab is a login shell). The
+command reaches that shell as separate arguments, never as a script, so
+it needs no quoting beyond what your own shell already did:
+
+| `$SHELL` | The tab runs | With `--hold` |
+|---|---|---|
+| `sh`, `bash`, `zsh`, `dash`, `ksh` | `$SHELL -i -c 'exec "$@"' $SHELL <cmd…>` | `$SHELL -i -c 'set +e; trap : INT; "$@"; trap - INT; exec "$0" -i' $SHELL <cmd…>` |
+| `fish` | `fish -i -c 'exec $argv' -- <cmd…>` | `fish -i -c 'exec /bin/sh -c $argv[1] $argv[2..]' -- '<the script above>' fish <cmd…>` |
+
+The shell is picked by the basename of `$SHELL`, which must be an
+absolute path. In the `--hold` forms `set +e` keeps a startup file's
+`set -e` from closing the tab when the command fails, and `trap : INT`
+keeps a Ctrl-C that stops the command from stopping the shell too (the
+command itself still gets Ctrl-C as usual). fish has no `trap` that does
+this, so after fish's startup files have run, its `--hold` hands the
+command and the fallback to `/bin/sh`; the shell you land in is fish.
+
+What `--shell` promises:
+
+- the command runs with the environment your shell's startup files set;
+- each argument arrives as one word, whatever spaces, quotes, `$`,
+  backslashes, newlines or emptiness it holds;
+- without `--hold` the command *is* the tab's process (the shell `exec`s
+  it), so the tab closes when it exits; with `--hold` the shell runs it,
+  then replaces itself with a fresh interactive shell, also after a
+  failure or a Ctrl-C.
+
+Its limits:
+
+- the wrapper is built where `roostctl` runs, from that machine's
+  `$SHELL` path and that platform's flags, so it describes a tab on the
+  same machine;
+- the shell is the caller's `$SHELL`, read by `roostctl`, not the one the
+  server's own tabs start;
+- the command must be a program on `PATH`, not a shell function or
+  alias; under zsh, a function or builtin your startup files define with
+  the command's name runs instead of the program;
+- Roost's shell integration is not loaded in that shell;
+- bash, zsh and dash are tested by running them; fish was checked by hand
+  against fish 4.9.3, and the same tests run it when a `fish` is on
+  `PATH` or `ROOST_TEST_FISH` names one. CI has none, so there fish is
+  covered by the tests of its argv only.
+
+Exit 2 (`usage`), before anything is sent:
+
+- `--shell` with no command after `--` (a tab with no command already
+  runs your shell);
+- a command whose first word starts with `-`, which the shell's `exec`
+  would read as an option;
+- a `$SHELL` that is not an absolute path, since a relative one would be
+  looked up from the tab's directory;
+- a `$SHELL` it does not support (`csh`, `tcsh`, `nu`, `xonsh`, …); the
+  message names the supported shells;
+- a `$SHELL` that is not valid UTF-8 (with `--hold` too).
+
+An unset or empty `$SHELL` is `/bin/sh`, with a warning on stderr.
+`--shell` is built by `roostctl` into `tab.open`'s `argv`, as `--hold`
+is, so it works against any server version.
 
 **The caller's opener.** `tab open` (and [`open`](#open)) also state who is opening the tab, so the new tab's display, bus, agent and SSH variables reflect the caller (see [Tab environment](ipc.md#tab-environment)). A `roostctl` whose own environment is an SSH context (any of `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY` set) declares itself remote with `origin` (its `SSH_CONNECTION` and `SSH_CLIENT`); otherwise it sends `env` with its `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS` and `SSH_AUTH_SOCK` (an empty `{}` when it has none). This holds on whichever socket it dials, and through a UI socket under `local-backend = session` the session sees the original caller's fields. A server that refuses `env` or `origin` by name with `unknown-field` is asked once more without them; any other `unknown-field` (`activate`, say) is reported as it always was.
 
@@ -725,6 +793,7 @@ no single convention `ensure` could join instead.
 roostctl open --project "review" --cwd "$PWD" -- bash -lc 'make test'
 roostctl open --project "review" --title "review" --focus -- vim
 roostctl open --project "review" --hold -- make test   # keep the tab open after it exits
+roostctl open --project "review" --shell -- codex      # found through your shell's startup files
 ```
 
 The one-shot agent verb: `project.ensure` (find-or-create, by exact name),
@@ -735,9 +804,9 @@ another caller into a second project of the same name (#221). `--cwd`
 defaults to `$PWD` and is used for **both** calls: the project (if this call
 creates it) and the new tab. Without `-- cmd…` the tab opens the default
 shell, same as [`tab open`](#tab-open-close-send-resize-reorder-dump);
-`--hold`, `--focus` and `--no-activate` compose exactly as they do there
-(`--focus` with `--no-activate` is exit 2 `usage`, before anything is
-sent).
+`--hold`, [`--shell`](#the-shell-flag), `--focus` and `--no-activate`
+compose exactly as they do there (`--focus` with `--no-activate` is exit 2
+`usage`, before anything is sent).
 
 Always prints `{"project", "tab", "created"}` — the ensured project, the
 opened tab, and whether the project was just created — **with or
@@ -747,6 +816,7 @@ without `--json`**: this is an agent verb, not a human-typed one.
 
 | Exit | `code` | When |
 |---|---|---|
+| 2 | `usage` | One of [`--shell`'s refusals](#the-shell-flag): no command after `--`, a command starting with `-`, or a `$SHELL` that is relative, unsupported or not UTF-8; nothing is sent |
 | 1 | `busy` | `identify --json`'s `local_backend_switch` shows a backend switch in progress — the project set is mid-flight, so a name resolved against it may not hold; the same `busy` the server itself answers with; retry once it settles |
 | 1 | *the server's own* | `tab.open`'s own refusal, verbatim — most notably `not-found` if the ensured project vanished between the two calls (a backend switch landing in that window, say). **The two calls are not atomic with each other**, only each is atomic on the server, so this is possible even though `ensure` itself never races another `ensure` |
 
@@ -1494,6 +1564,10 @@ which prints its help and exits 0, as the `cli-skills` convention every
 skill-shipping CLI follows requires. `doctor` and `session status` still
 print their report on stdout when they fail.
 
+A reader that closes stdout early (`roostctl tab list --json | head -n 1`)
+only stops the output: the command still finishes its work and exits
+with its own status, never a panic.
+
 With `--json` (read off the raw command line even when parsing itself
 failed), the line is a JSON envelope instead:
 
@@ -1513,7 +1587,7 @@ failed), the line is a JSON envelope instead:
 | 1 | *the server's own* | The server refused the request; its code is passed through verbatim (`not-found`, `invalid-param`, `unknown-op`, …) |
 | 1 | `unsupported` | This server does not serve an op the command needs |
 | 1 | `checks-failed` | `doctor` found a failing check; the report itself is on stdout |
-| 1 | `failed` | Something on this machine outside the wire: a file that could not be written, a binary that could not be found, an unset `$HOME`, or [`skill install`](#skill-install) refusing to replace what it did not write |
+| 1 | `failed` | Something on this machine outside the wire: a file that could not be written, a binary that could not be found, an unset `$HOME`, stdout that could not be written for a reason other than its reader closing, or [`skill install`](#skill-install) refusing to replace what it did not write |
 | 3 | `not-running` | `session status` found no session running |
 | 4 | `timeout` | `wait`'s or `tab prompt`'s condition did not hold before `--timeout` |
 | 4 | `stalled` | `tab prompt` wrote the prompt and the tab reached no `running` within `--activity-timeout`. CLI-local: no server answers this code |

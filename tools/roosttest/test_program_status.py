@@ -696,20 +696,21 @@ def _panel_entry(roost: Roost, tab: int) -> dict | None:
     return None
 
 
-def test_a_record_only_agent_gets_a_panel_row_named_by_its_app(iced_lane):
+@pytest.mark.parametrize(("app", "label"), [("crush", "Crush"), ("antigravity", "Antigravity")])
+def test_a_record_only_agent_gets_a_panel_row_named_by_its_app(iced_lane, app, label):
     roost = iced_lane.client
     tab = iced_lane.quiet_tab()
     roost.set_title(tab, "deploy-pane")
     assert _panel_entry(roost, tab) is None, "a quiet tab is no agent"
 
-    iced_lane.fed(tab, osc7501(state="blocked", app="crush", msg="approve Bash"))
+    iced_lane.fed(tab, osc7501(state="blocked", app=app, msg="approve Bash"))
 
     def row() -> dict | None:
         entry = _panel_entry(roost, tab)
         return entry if entry is not None and entry["lifecycle"] == "waiting" else None
 
     entry = sessionlib.wait_until(row, 10.0, f"tab {tab}'s record in the Agents panel")
-    assert entry["agent"] == "Crush", entry
+    assert entry["agent"] == label, entry
     assert entry["name"] == "deploy-pane", entry
     assert entry["status_text"] == "Waiting · approve Bash", entry
     assert roost.tab(tab).get("ownership") is None, "no hook ownership is made up for the row"

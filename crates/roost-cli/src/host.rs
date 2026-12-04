@@ -161,9 +161,11 @@ async fn add(
         crate::print_json(&resp)?;
         return Ok(0);
     }
-    println!(
+    outln!(
         "added host {} — {} -> {}",
-        resp.host.id, resp.host.label, resp.host.target
+        resp.host.id,
+        resp.host.label,
+        resp.host.target
     );
     Ok(0)
 }
@@ -178,7 +180,7 @@ async fn list(ui: &mut UiSocket<'_>, json: bool) -> Result<i32, CliError> {
         return Ok(0);
     }
     if resp.hosts.is_empty() {
-        println!("no saved hosts");
+        outln!("no saved hosts");
         return Ok(0);
     }
     // Best-effort, and only for the human form: a UI too old for the op,
@@ -192,9 +194,13 @@ async fn list(ui: &mut UiSocket<'_>, json: bool) -> Result<i32, CliError> {
     for h in &resp.hosts {
         let last = h.last_connected.as_deref().unwrap_or("never");
         let state = states.get(&h.id).map(String::as_str).unwrap_or("?");
-        println!(
+        outln!(
             "{}  {}  target={}  state={}  last_connected={}",
-            h.id, h.label, h.target, state, last
+            h.id,
+            h.label,
+            h.target,
+            state,
+            last
         );
     }
     Ok(0)
@@ -218,11 +224,11 @@ async fn status(ui: &mut UiSocket<'_>, id: Option<&str>, json: bool) -> Result<i
     if json {
         crate::print_json(&resp)?;
     } else if resp.hosts.is_empty() {
-        println!("no saved hosts");
+        outln!("no saved hosts");
     } else {
         for h in &resp.hosts {
             for line in status_lines(h) {
-                println!("{line}");
+                outln!("{line}");
             }
         }
     }
@@ -354,7 +360,7 @@ async fn remove(ui: &mut UiSocket<'_>, id: &str, json: bool) -> Result<i32, CliE
     if json {
         crate::print_json(&result)?;
     } else {
-        println!("removed host {id}");
+        outln!("removed host {id}");
     }
     Ok(0)
 }
@@ -410,7 +416,7 @@ async fn connection(
     if json {
         crate::print_json(&resp)?;
     } else {
-        println!("{}  {}  {}", resp.host.id, resp.host.label, resp.state);
+        outln!("{}  {}  {}", resp.host.id, resp.host.label, resp.state);
     }
     Ok(0)
 }
