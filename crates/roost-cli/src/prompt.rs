@@ -1023,10 +1023,13 @@ mod tests {
     async fn the_timeout_starts_once_the_file_is_read() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let fifo = dir.path().join("brief");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("run mkfifo");
+        let made = {
+            let _env = crate::TEST_ENV.lock().await;
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo")
+        };
         assert!(made.success(), "mkfifo {}", fifo.display());
         let writer = {
             let fifo = fifo.clone();

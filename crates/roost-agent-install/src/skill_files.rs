@@ -19,8 +19,13 @@ pub const REFERENCE_DIR: &str = "references";
 /// Every file under `skills/roost/`, by its path relative to that
 /// directory with `/` separators, and its contents. A file added there
 /// and not listed here fails `the_table_is_the_skill_directory`.
-pub const SKILL_FILES: &[(&str, &str)] =
-    &[(SKILL_ENTRY, include_str!("../../../skills/roost/SKILL.md"))];
+pub const SKILL_FILES: &[(&str, &str)] = &[
+    (SKILL_ENTRY, include_str!("../../../skills/roost/SKILL.md")),
+    (
+        "references/orchestrating-agents.md",
+        include_str!("../../../skills/roost/references/orchestrating-agents.md"),
+    ),
+];
 
 /// `SKILL.md`'s text.
 pub fn skill_md() -> &'static str {

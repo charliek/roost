@@ -43,7 +43,9 @@ Coming from `Roost-Iced.app`? See
 
 Roost ships a skill that teaches your coding agent to drive a running Roost
 through `roostctl`: open a project tab running a command, send input, read a
-tab's screen, wait on its state, watch events, and notify you. Install Roost
+tab's screen, wait on its state, watch events, and notify you. It also has
+the procedure for one agent running several others in tabs and coordinating
+them ([Coordinating Agents](docs/guides/coordinating-agents.md)). Install Roost
 (above) first, since the skill drives it; then one command installs the skill
 for Codex, Cursor, Antigravity, craze and Claude Code alike, and
 `roostctl skill show` prints it:

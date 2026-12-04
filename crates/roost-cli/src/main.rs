@@ -6415,6 +6415,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_hold_rewrites_argv_like_tab_open_does() {
+        let _env = TEST_ENV.lock().await;
         let ui = FakeUi::start("open-hold", answer_ensure_and_open);
         assert_eq!(
             run_argv_env(

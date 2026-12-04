@@ -1,9 +1,12 @@
 # Agent Skill
 
-Roost ships a skill — `skills/roost/SKILL.md` in the repo — that
+Roost ships a skill — `skills/roost/` in the repo — that
 teaches a coding agent to drive a *running* Roost through `roostctl`:
 open a project tab running a command, send it input, read its screen,
-wait on its state, watch events, and notify the user. It's the
+wait on its state, watch events, and notify the user. A second file in
+it, `references/orchestrating-agents.md`, is the procedure for one
+agent running several others in tabs; [Coordinating
+Agents](coordinating-agents.md) describes that use. It's the
 outbound half of driving Roost from an agent; see [Relation to agent
 integration](#relation-to-agent-integration) below for the other half.
 
@@ -11,7 +14,9 @@ integration](#relation-to-agent-integration) below for the other half.
 
 The skill's own description states its triggering rule plainly, and
 it's deliberately narrow: use it only when the user mentions Roost, or
-asks to open, inspect, drive, or wait on a Roost tab or project — never
+asks to open, inspect, drive, or wait on a Roost tab or project (which
+includes asking to start a worker session in a Roost tab, or to run
+tasks in parallel or orchestrate agents in Roost tabs) — never
 merely because a task could benefit from a background terminal, a
 second shell, or parallel work in general. It also requires a running
 Roost: the skill's first instruction is to check with `roostctl
@@ -101,7 +106,8 @@ roostctl skill show --json       # {"topic": "roost", "format": "markdown", "con
 ```
 
 Give it a reference file's name to print `references/<name>.md` instead
-of `SKILL.md`.
+of `SKILL.md`: `roostctl skill show orchestrating-agents` is the one
+there is today.
 
 It needs no running Roost — an agent has to be able to read the skill
 before it can check whether one is running. Bare `roostctl skill` prints

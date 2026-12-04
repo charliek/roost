@@ -63,7 +63,9 @@ As of v0.1.0 (2026-11-07):
   environment, writing no agent's config but Cursor's, an opt-in
   ([DL-36](decision-history.md#dl-36-roost-connects-agents-without-writing-their-configs-2026-11-08)). The sidebar has an Agents panel.
 - **A scriptable surface.** `roostctl`, the JSON IPC socket and the
-  agent skill reach every op the window does.
+  agent skill reach every op the window does. One agent coordinating
+  several in tabs is a supported use of it
+  ([DL-37](decision-history.md#dl-37-coordinating-agents-is-supported-through-the-op-set-and-the-skill-2026-12-04)).
 - **Roost mobile**, a prototype: a Flutter + Rust Android client of
   `roost-session` over Tailscale SSH, built from source until it reaches
   the Play Store
@@ -397,6 +399,7 @@ its record there and a row here, in the PR that builds it.
 | [34](decision-history.md#dl-34-a-mobile-client-of-roost-session-2026-11-03) | A mobile client of `roost-session` | 2026-11-03 | Current | A prototype shipped in v0.1.0. |
 | [35](decision-history.md#dl-35-split-panes-leave-the-non-goals-under-discovery-2026-11-08) | Split panes leave the non-goals | 2026-11-08 | Current | Not a non-goal, not planned; a tab is one terminal. |
 | [36](decision-history.md#dl-36-roost-connects-agents-without-writing-their-configs-2026-11-08) | Agents connect without config writes | 2026-11-08 | Current | Env for Claude Code and OpenCode, 7501 for Codex and Grok, Cursor opt-in; gx dropped. |
+| [37](decision-history.md#dl-37-coordinating-agents-is-supported-through-the-op-set-and-the-skill-2026-12-04) | Coordinating agents: the op set and the skill | 2026-12-04 | Current | Supported; Roost is not an orchestrator. The skill installs by the `cli-skills` convention. |
 
 ## Related docs
 
