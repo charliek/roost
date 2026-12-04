@@ -9,7 +9,7 @@
 //! ```text
 //! <version>/roost/.claude-plugin/plugin.json
 //! <version>/roost/hooks/hooks.json
-//! <version>/roost/skills/roost/SKILL.md
+//! <version>/roost/skills/roost/SKILL.md     (and every other skill file)
 //! <version>/opencode/roost-agent-state.js
 //! ```
 //!
@@ -45,10 +45,6 @@ use crate::jsonedit;
 pub const CLAUDE_PLUGIN_NAME: &str = "roost";
 
 const OPENCODE_DIR: &str = "opencode";
-
-/// The one SKILL.md. `roostctl skill` prints the same file, and the
-/// marketplace plugin serves it from the repo, so the three cannot drift.
-const SKILL: &str = include_str!("../../../skills/roost/SKILL.md");
 
 /// Hex digits of the content digest that name a version directory.
 const VERSION_LEN: usize = 16;
@@ -123,7 +119,8 @@ fn claude_hooks() -> Json {
 
 fn assets() -> Vec<Asset> {
     let plugin = CLAUDE_PLUGIN_NAME;
-    vec![
+    let skill = crate::skill_files::SKILL_NAME;
+    let mut assets = vec![
         Asset {
             path: format!("{plugin}/.claude-plugin/plugin.json"),
             bytes: render(&plugin_manifest()),
@@ -132,15 +129,20 @@ fn assets() -> Vec<Asset> {
             path: format!("{plugin}/hooks/hooks.json"),
             bytes: render(&claude_hooks()),
         },
-        Asset {
-            path: format!("{plugin}/skills/{plugin}/SKILL.md"),
-            bytes: SKILL.as_bytes().to_vec(),
-        },
-        Asset {
-            path: format!("{OPENCODE_DIR}/{}", roost_agent::opencode::PLUGIN_FILE_NAME),
-            bytes: roost_agent::opencode::PLUGIN_SOURCE.as_bytes().to_vec(),
-        },
-    ]
+    ];
+    assets.extend(
+        crate::skill_files::SKILL_FILES
+            .iter()
+            .map(|(path, text)| Asset {
+                path: format!("{plugin}/skills/{skill}/{path}"),
+                bytes: text.as_bytes().to_vec(),
+            }),
+    );
+    assets.push(Asset {
+        path: format!("{OPENCODE_DIR}/{}", roost_agent::opencode::PLUGIN_FILE_NAME),
+        bytes: roost_agent::opencode::PLUGIN_SOURCE.as_bytes().to_vec(),
+    });
+    assets
 }
 
 /// The version directory's name: a digest over every path and its bytes,
@@ -416,17 +418,33 @@ mod tests {
         assert_eq!(manifest.get("name").and_then(Json::as_str), Some("roost"));
     }
 
-    /// The skill in the env plugin is the repo's SKILL.md, byte for byte,
-    /// read off disk here rather than through the constant the writer uses.
+    /// The skill in the env plugin is the repo's `skills/roost/`, file for
+    /// file and byte for byte, read off disk here rather than through the
+    /// table the writer uses.
     #[test]
     fn the_skill_is_the_repo_skill() {
         let (_scratch, dir) = root();
         let assets = materialize(&dir).expect("materialize");
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/roost/SKILL.md");
-        assert_eq!(
-            fs::read(assets.claude_plugin_dir.join("skills/roost/SKILL.md")).expect("skill"),
-            fs::read(&repo).expect("repo skill")
-        );
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/roost");
+        let installed = assets.claude_plugin_dir.join("skills/roost");
+        for (path, _) in crate::skill_files::SKILL_FILES {
+            assert_eq!(
+                fs::read(installed.join(path)).unwrap_or_else(|e| panic!("{path}: {e}")),
+                fs::read(repo.join(path)).unwrap_or_else(|e| panic!("repo {path}: {e}")),
+                "{path}"
+            );
+        }
+        let mut found = BTreeSet::new();
+        entries(&installed, Path::new(""), &mut found).expect("walk");
+        let files: BTreeSet<PathBuf> = found
+            .into_iter()
+            .filter(|path| installed.join(path).is_file())
+            .collect();
+        let tabled: BTreeSet<PathBuf> = crate::skill_files::SKILL_FILES
+            .iter()
+            .map(|(path, _)| PathBuf::from(path))
+            .collect();
+        assert_eq!(files, tabled);
     }
 
     #[test]

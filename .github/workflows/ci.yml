@@ -156,8 +156,9 @@ jobs:
             docnav:
               - 'zensical.toml'
               - 'docs/**'
-              # Same class: roost-cli `include_str!`s skills/roost/SKILL.md
-              # (its recipe-parity tests) and its tests read .claude-plugin/.
+              # Same class: roost-agent-install `include_str!`s skills/roost/
+              # (roost-cli's recipe-parity tests read that table) and
+              # roost-cli's tests read .claude-plugin/.
               - 'skills/**'
               - '.claude-plugin/**'
             # examples/ipc-consumer is its own workspace, outside

@@ -43,5 +43,10 @@ base64     = "0.22"
 # roost-session binary. A permission-bit read cannot answer that.
 libc       = "0.2"
 
+[dev-dependencies]
+# `skill install`'s tests run in throwaway homes; already in the workspace
+# graph through roost-agent-install's own tests.
+tempfile = "3"
+
 [lints]
 workspace = true

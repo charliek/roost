@@ -146,8 +146,10 @@ wrapper small.
 - Errors are returned, not logged-and-swallowed. Log at the boundary
   that handles them.
 - Rust unit tests live inline in `#[cfg(test)] mod tests`; `tests/*_test.rs`
-  is for cross-crate integration tests, and is impossible in the binary
-  crates (`roost-iced`, `roost-cli`) — no lib target to link against.
+  is for cross-crate integration tests. In the binary crates (`roost-iced`,
+  `roost-cli`) a test there cannot link against the crate (no lib target),
+  but one that spawns the built binary through `env!("CARGO_BIN_EXE_<name>")`
+  is fine (`crates/roost-cli/tests/`).
 - **Install [`cargo-nextest`](https://nexte.st)** — optional, but `make
   test-rust` picks it up and runs ~2.5× faster (158s → 63s). Without it the
   same binaries run under `cargo test`; `make which-runner` says which you

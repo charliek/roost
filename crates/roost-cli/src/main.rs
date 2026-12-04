@@ -41,7 +41,7 @@
 //!   roostctl host {add,list,remove,connect,disconnect}
 //!     add: --label, --target, [--verify]; the last three: --id
 //!   roostctl rpc <op> [params]
-//!   roostctl skill
+//!   roostctl skill {show [REFERENCE],install}
 //!
 //! `--json` is global: every verb but the two hooks prints one JSON
 //! document with it, and every failure goes through [`CliError`]'s one
@@ -78,6 +78,7 @@ mod opener;
 mod prompt;
 mod report;
 mod session;
+mod skill_install;
 mod wait;
 mod window;
 
@@ -146,11 +147,6 @@ const MUTATING_TAB_VERBS: &[&str] = &[
     "tab take-size",
 ];
 
-/// The agent skill `roostctl skill` prints: the repo's `skills/roost/SKILL.md`,
-/// which the Claude Code plugin and `npx skills add` also install, so the
-/// binary and the published skill cannot disagree.
-const SKILL: &str = include_str!("../../../skills/roost/SKILL.md");
-
 /// The pinned JSON Schema bundle `roostctl schema` prints:
 /// `roost_ipc::schema::bundle_json()`, checked in at
 /// `docs/reference/api/roost-ipc.schema.json` and kept byte-identical to
@@ -189,7 +185,8 @@ const NO_TAB: &str = "no --tab and ROOST_TAB_ID is unset; refusing to guess the 
                   time. A failure prints `roostctl: <code>: <message>` on \
                   stderr, or \
                   {\"error\":{\"code\",\"message\"}} under --json.",
-    after_help = "Driving Roost from an agent? `roostctl skill` prints the skill; \
+    after_help = "Driving Roost from an agent? `roostctl skill show` prints the skill and \
+                  `roostctl skill install` installs it for your agents; \
                   docs: https://charliek.github.io/roost/guides/automation/"
 )]
 struct Args {
@@ -508,11 +505,15 @@ enum Cmd {
         /// stdin. Omitted ⇒ `{}`.
         params: Option<String>,
     },
-    /// Print the agent skill: the `SKILL.md` that teaches a coding agent
-    /// to drive Roost with this CLI, byte for byte as the plugin installs
-    /// it. Needs no running Roost. `--json` prints
-    /// `{"topic":"roost","format":"markdown","content"}`.
-    Skill,
+    /// The agent skill that teaches a coding agent to drive Roost with
+    /// this CLI: `skill show` prints it, `skill install` installs it where
+    /// agents look. Bare `skill` prints this help and exits 0. Needs no
+    /// running Roost.
+    #[command(allow_external_subcommands = true)]
+    Skill {
+        #[command(subcommand)]
+        cmd: Option<SkillCmd>,
+    },
     /// Print the wire's JSON Schema bundle: every op's params and
     /// result, every event's data, and the envelopes around them
     /// (`docs/reference/api/roost-ipc.schema.json`), byte for byte as
@@ -545,6 +546,34 @@ enum Cmd {
         #[arg(long, value_enum, default_value = "auto")]
         color: doctor::ColorMode,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum SkillCmd {
+    /// Print `SKILL.md`, byte for byte as `skill install` from this
+    /// `roostctl` writes it, or one of its reference files by name. `--json` prints
+    /// `{"topic","format":"markdown","content"}`, `topic` being `roost` for
+    /// `SKILL.md` and the reference's name otherwise.
+    Show {
+        /// A reference file by its name without `.md`
+        /// (`references/<name>.md`). Omitted, `SKILL.md`.
+        reference: Option<String>,
+    },
+    /// Install the skill into `~/.agents/skills/roost/`, where Codex,
+    /// Cursor, Antigravity and craze look, and link
+    /// `~/.claude/skills/roost` (`$CLAUDE_CONFIG_DIR/skills/roost` when
+    /// that is set) to it for Claude Code. Run the same command again
+    /// after upgrading Roost: the installed copy does not follow the
+    /// binary.
+    ///
+    /// Refuses (exit 1) to replace anything it did not install unless
+    /// `--force` is given, and never replaces a destination that is the
+    /// other one, or inside it. `--json` prints
+    /// `{skill, version, scope, status, dir, link?, target?, files, note?}`,
+    /// `status` being `installed`, `updated` or `unchanged`.
+    Install(skill_install::Args),
+    #[command(external_subcommand)]
+    Unknown(Vec<OsString>),
 }
 
 #[derive(Subcommand, Debug)]
@@ -1054,7 +1083,10 @@ fn report(error: &CliError, json: bool) -> i32 {
 /// A command line clap would not accept, rendered like every other
 /// failure. `--help` and `--version` are not failures and still print to
 /// stdout; a missing subcommand prints clap's help unchanged, because
-/// that help is the usage text.
+/// that help is the usage text. `skill` never gets here without one: its
+/// subcommand is optional, because the `cli-skills` convention every
+/// agent CLI of this kind follows has a bare `skill` print help and exit
+/// 0 ([`run_skill`]).
 fn refuse_command_line(error: &clap::Error, argv: &[OsString]) -> i32 {
     use clap::error::ErrorKind;
     if matches!(
@@ -1140,8 +1172,8 @@ async fn run(
         // dotfiles.
         Cmd::Claude(ClaudeCmd::Install) => claude_install(json),
         // An agent reads the skill to learn how to find a Roost, so it
-        // must print with none running.
-        Cmd::Skill => write_skill(&mut std::io::stdout().lock(), json),
+        // must print, and install, with none running.
+        Cmd::Skill { cmd } => run_skill(cmd, json),
         // Same reasoning as `skill`: a schema consumer reads the
         // contract to learn how to talk to a Roost, so it must print
         // with none running, and it never dials a socket.
@@ -1979,7 +2011,7 @@ async fn run_on_ui(
         Cmd::ClaudeHook { .. }
         | Cmd::AgentHook { .. }
         | Cmd::Claude(_)
-        | Cmd::Skill
+        | Cmd::Skill { .. }
         | Cmd::Schema
         | Cmd::Doctor { .. }
         | Cmd::Session(_)
@@ -1988,20 +2020,87 @@ async fn run_on_ui(
     Ok(0)
 }
 
-/// `skill`'s output. A reader that hung up (`roostctl skill | head`) got
-/// what it wanted, so that is success, as it is for `events`.
-fn write_skill(out: &mut impl Write, json: bool) -> Result<i32, CliError> {
+const UNKNOWN_SKILL_VERB: &str =
+    "unknown `skill` subcommand; `roostctl skill show` prints the skill and \
+     `roostctl skill install` installs it";
+
+fn run_skill(cmd: Option<SkillCmd>, json: bool) -> Result<i32, CliError> {
+    match cmd {
+        None if json => Err(CliError::Usage(
+            "bare `skill` prints help, which has no JSON form; `roostctl skill show --json` \
+             prints the skill"
+                .into(),
+        )),
+        None => print_skill_help(),
+        Some(SkillCmd::Show { reference }) => {
+            let (topic, content) = skill_document(reference.as_deref())?;
+            write_skill(&mut std::io::stdout().lock(), json, topic, content)
+        }
+        Some(SkillCmd::Install(args)) => skill_install::run(&args, json),
+        // External, so the word is never echoed back: an agent that
+        // guesses a verb gets one fixed answer.
+        Some(SkillCmd::Unknown(words)) => {
+            let json = json
+                || words
+                    .iter()
+                    .take_while(|word| *word != "--")
+                    .any(|word| word == "--json");
+            Ok(report(&CliError::Usage(UNKNOWN_SKILL_VERB.into()), json))
+        }
+    }
+}
+
+fn print_skill_help() -> Result<i32, CliError> {
+    use clap::CommandFactory;
+    let Err(help) = Args::command().try_get_matches_from(["roostctl", "skill", "--help"]) else {
+        return Err(CliError::Failed("clap printed no help for `skill`".into()));
+    };
+    match help.print() {
+        Ok(()) => Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
+        Err(e) => Err(CliError::Failed(format!("write the help: {e}"))),
+    }
+}
+
+/// The file `skill show [reference]` prints, and its `topic`.
+fn skill_document(reference: Option<&str>) -> Result<(&'static str, &'static str), CliError> {
+    use roost_agent_install::skill_files;
+    let Some(name) = reference else {
+        return Ok((skill_files::SKILL_NAME, skill_files::skill_md()));
+    };
+    if let Some((stem, _, text)) = skill_files::references().find(|(stem, _, _)| *stem == name) {
+        return Ok((stem, text));
+    }
+    let names: Vec<&str> = skill_files::references().map(|(stem, _, _)| stem).collect();
+    Err(CliError::Usage(if names.is_empty() {
+        "no such skill reference: this skill has none; `roostctl skill show` prints SKILL.md".into()
+    } else {
+        format!(
+            "no such skill reference; `roostctl skill show` takes one of: {}",
+            names.join(", ")
+        )
+    }))
+}
+
+/// `skill show`'s output. A reader that hung up (`roostctl skill show |
+/// head`) got what it wanted, so that is success, as it is for `events`.
+fn write_skill(
+    out: &mut impl Write,
+    json: bool,
+    topic: &str,
+    content: &str,
+) -> Result<i32, CliError> {
     let body = if json {
         let value = serde_json::json!({
-            "topic": "roost",
+            "topic": topic,
             "format": "markdown",
-            "content": SKILL,
+            "content": content,
         });
         serde_json::to_string_pretty(&value)
             .map_err(|e| CliError::Failed(format!("encode the skill as JSON: {e}")))?
             + "\n"
     } else {
-        SKILL.to_string()
+        content.to_string()
     };
     match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => Ok(0),
@@ -3682,7 +3781,8 @@ mod tests {
         &["host", "connect", "--id", "a"],
         &["host", "disconnect", "--id", "a"],
         &["rpc", "tab.list"],
-        &["skill"],
+        &["skill", "show"],
+        &["skill", "install"],
         &["schema"],
         &["doctor"],
     ];
@@ -5934,15 +6034,28 @@ mod tests {
         assert_eq!(with_tab, classified);
     }
 
-    // `roostctl skill` and the SKILL.md it embeds (plan 066 §3.3).
+    // `roostctl skill` and the skill files it embeds (plan 066 §3.3).
 
     /// The executable fence marker; a harness replays exactly these.
     const RECIPE_FENCE: &str = "```bash roost-recipe";
 
+    /// `SKILL.md`, the file every rule below reads.
+    fn skill_md() -> &'static str {
+        roost_agent_install::skill_files::skill_md()
+    }
+
+    /// Every Markdown file of the skill, by its path under `skills/roost/`.
+    fn skill_markdown() -> impl Iterator<Item = (&'static str, &'static str)> {
+        roost_agent_install::skill_files::SKILL_FILES
+            .iter()
+            .copied()
+            .filter(|(path, _)| path.ends_with(".md"))
+    }
+
     /// Each ` ```bash roost-recipe ` fence as its logical lines — a
-    /// trailing `\` joins the next line — with the SKILL.md line number
+    /// trailing `\` joins the next line — with the line number in `file`
     /// each starts on.
-    fn recipe_fences(doc: &str) -> Vec<Vec<(usize, String)>> {
+    fn recipe_fences(file: &str, doc: &str) -> Vec<Vec<(usize, String)>> {
         let mut fences = Vec::new();
         let mut open: Option<Vec<(usize, String)>> = None;
         let mut continued: Option<(usize, String)> = None;
@@ -5954,16 +6067,13 @@ mod tests {
                 } else {
                     assert!(
                         !(line.starts_with("```") && line.contains("roost-recipe")),
-                        "SKILL.md:{number}: a misspelt recipe fence would be skipped: {line}"
+                        "{file}:{number}: a misspelt recipe fence would be skipped: {line}"
                     );
                 }
                 continue;
             };
             if line.trim_end() == "```" {
-                assert!(
-                    continued.is_none(),
-                    "SKILL.md:{number}: a fence ends on `\\`"
-                );
+                assert!(continued.is_none(), "{file}:{number}: a fence ends on `\\`");
                 if let Some(fence) = open.take() {
                     fences.push(fence);
                 }
@@ -5981,7 +6091,7 @@ mod tests {
                 }
             }
         }
-        assert!(open.is_none(), "SKILL.md ends inside a recipe fence");
+        assert!(open.is_none(), "{file} ends inside a recipe fence");
         fences
     }
 
@@ -6161,35 +6271,74 @@ mod tests {
         assert!(roostctl_argvs("# roostctl identify").is_empty());
     }
 
-    /// Every `roostctl` in every executable fence parses through clap, so
-    /// a recipe pins its options and not only its verb names.
+    /// What makes a recipe line that clap accepts wrong to teach: the
+    /// `skill` group parses a bare call and any subcommand word.
+    fn recipe_refusal(args: &Args) -> Option<&'static str> {
+        match &args.command {
+            Cmd::Skill { cmd: None } => {
+                Some("bare `skill` prints help; `skill show` prints the skill")
+            }
+            Cmd::Skill {
+                cmd: Some(SkillCmd::Unknown(_)),
+            } => Some("not a `skill` subcommand"),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_recipe_with_bare_or_unknown_skill_is_refused() {
+        for argv in [&["skill"][..], &["skill", "shwo"]] {
+            let args = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(recipe_refusal(&args).is_some(), "{argv:?}");
+        }
+        for argv in [&["skill", "show"][..], &["skill", "install"], &["identify"]] {
+            let args = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(recipe_refusal(&args), None, "{argv:?}");
+        }
+    }
+
+    /// Every `roostctl` in every executable fence of every skill file
+    /// parses through clap, so a recipe pins its options and not only its
+    /// verb names.
     #[test]
     fn every_skill_recipe_parses_as_a_roostctl_command_line() {
-        let fences = recipe_fences(SKILL);
-        assert!(!fences.is_empty(), "SKILL.md has no `{RECIPE_FENCE}` fence");
-        for fence in &fences {
-            let mut invocations = 0;
-            for (number, line) in fence {
-                let argvs = roostctl_argvs(line);
-                if line.contains("roostctl") {
-                    assert!(
-                        !argvs.is_empty(),
-                        "SKILL.md:{number}: `{line}` names roostctl but runs none"
-                    );
-                }
-                for argv in argvs {
-                    invocations += 1;
-                    let full = std::iter::once("roostctl".to_string()).chain(argv.iter().cloned());
-                    if let Err(error) = Args::try_parse_from(full) {
-                        panic!("SKILL.md:{number}: `{line}` does not parse as {argv:?}:\n{error}");
+        assert!(
+            !recipe_fences("SKILL.md", skill_md()).is_empty(),
+            "SKILL.md has no `{RECIPE_FENCE}` fence"
+        );
+        for (file, doc) in skill_markdown() {
+            for fence in &recipe_fences(file, doc) {
+                let mut invocations = 0;
+                for (number, line) in fence {
+                    let argvs = roostctl_argvs(line);
+                    if line.contains("roostctl") {
+                        assert!(
+                            !argvs.is_empty(),
+                            "{file}:{number}: `{line}` names roostctl but runs none"
+                        );
+                    }
+                    for argv in argvs {
+                        invocations += 1;
+                        let full =
+                            std::iter::once("roostctl".to_string()).chain(argv.iter().cloned());
+                        match Args::try_parse_from(full) {
+                            Err(error) => panic!(
+                                "{file}:{number}: `{line}` does not parse as {argv:?}:\n{error}"
+                            ),
+                            Ok(args) => {
+                                if let Some(why) = recipe_refusal(&args) {
+                                    panic!("{file}:{number}: `{line}`: {why}");
+                                }
+                            }
+                        }
                     }
                 }
+                let first = fence.first().map_or(0, |(number, _)| *number);
+                assert!(
+                    invocations > 0,
+                    "the recipe fence at {file}:{first} runs no roostctl"
+                );
             }
-            let first = fence.first().map_or(0, |(number, _)| *number);
-            assert!(
-                invocations > 0,
-                "the recipe fence at SKILL.md:{first} runs no roostctl"
-            );
         }
     }
 
@@ -6197,7 +6346,9 @@ mod tests {
     /// [`MUTATING_TAB_VERBS`], so a verb added there must be named here.
     #[test]
     fn the_skill_tab_rule_names_every_mutating_verb() {
-        let (_, rules) = SKILL.split_once("\n## Rules\n").expect("a Rules section");
+        let (_, rules) = skill_md()
+            .split_once("\n## Rules\n")
+            .expect("a Rules section");
         let rules = rules.split("\n## ").next().unwrap_or(rules);
         let mut items: Vec<String> = Vec::new();
         let mut in_item = false;
@@ -6230,30 +6381,74 @@ mod tests {
         }
     }
 
-    /// AC3: what `skill` prints is the file the plugin installs, read from
-    /// disk rather than through the same `include_str!`.
+    /// AC3: what `skill show` prints is the file the plugin installs, read
+    /// from disk rather than through the same `include_str!`.
     #[test]
-    fn skill_prints_skill_md_byte_for_byte() {
+    fn skill_show_prints_skill_md_byte_for_byte() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/roost/SKILL.md");
         let on_disk = std::fs::read_to_string(&path).expect("skills/roost/SKILL.md");
+        let (topic, content) = skill_document(None).expect("SKILL.md");
 
         let mut printed = Vec::new();
-        assert_eq!(write_skill(&mut printed, false), Ok(0));
+        assert_eq!(write_skill(&mut printed, false, topic, content), Ok(0));
         assert!(
             printed == on_disk.as_bytes(),
-            "`roostctl skill` printed {} bytes, SKILL.md has {}",
+            "`roostctl skill show` printed {} bytes, SKILL.md has {}",
             printed.len(),
             on_disk.len()
         );
 
         let mut printed = Vec::new();
-        assert_eq!(write_skill(&mut printed, true), Ok(0));
+        assert_eq!(write_skill(&mut printed, true, topic, content), Ok(0));
         let envelope: serde_json::Value =
             serde_json::from_slice(&printed).expect("one JSON document");
         assert_eq!(
             envelope,
             serde_json::json!({"topic": "roost", "format": "markdown", "content": on_disk})
         );
+    }
+
+    /// Every reference file is reachable by its stem, and a name that is
+    /// not one is `usage` that does not echo it.
+    #[test]
+    fn skill_show_takes_each_reference_by_name_and_refuses_others() {
+        for (stem, path, text) in roost_agent_install::skill_files::references() {
+            assert_eq!(skill_document(Some(stem)), Ok((stem, text)), "{path}");
+        }
+        let error = skill_document(Some("no-such-ref")).expect_err("unknown");
+        assert_eq!(error.code(), "usage");
+        assert!(!error.message().contains("no-such-ref"), "{error:?}");
+        assert_eq!(skill_document(Some("SKILL")).map(|(t, _)| t).ok(), None);
+    }
+
+    /// Bare `skill` parses with no subcommand; with `--json` it is `usage`
+    /// naming `skill show --json`; an unknown word parses as `Unknown` and
+    /// is not in the message.
+    #[test]
+    fn bare_skill_is_help_and_an_unknown_verb_is_fixed_usage() {
+        let Args { command, json, .. } = parse(&["skill"]).expect("bare skill parses");
+        assert!(!json);
+        assert!(matches!(command, Cmd::Skill { cmd: None }), "{command:?}");
+
+        let error = run_skill(None, true).expect_err("--json alone");
+        assert_eq!(error.code(), "usage");
+        assert!(error.message().contains("skill show --json"), "{error:?}");
+
+        for argv in [
+            &["skill", "bogus"][..],
+            &["skill", "bogus", "--json"],
+            &["--json", "skill", "bogus"],
+        ] {
+            let Args { command, .. } = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let Cmd::Skill {
+                cmd: Some(SkillCmd::Unknown(words)),
+            } = command
+            else {
+                panic!("{argv:?} is not an unknown skill verb: {command:?}");
+            };
+            assert_eq!(words[0], "bogus");
+        }
+        assert!(!UNKNOWN_SKILL_VERB.contains("bogus"));
     }
 
     #[test]
@@ -6268,11 +6463,21 @@ mod tests {
             }
         }
         assert_eq!(
-            write_skill(&mut Refuses(std::io::ErrorKind::BrokenPipe), false),
+            write_skill(
+                &mut Refuses(std::io::ErrorKind::BrokenPipe),
+                false,
+                "roost",
+                "x"
+            ),
             Ok(0)
         );
-        let error = write_skill(&mut Refuses(std::io::ErrorKind::StorageFull), false)
-            .expect_err("a full disk is a failure");
+        let error = write_skill(
+            &mut Refuses(std::io::ErrorKind::StorageFull),
+            false,
+            "roost",
+            "x",
+        )
+        .expect_err("a full disk is a failure");
         assert_eq!(error.code(), "failed");
     }
 
@@ -6306,27 +6511,6 @@ mod tests {
         let error = write_schema(&mut Refuses(std::io::ErrorKind::StorageFull))
             .expect_err("a full disk is a failure");
         assert_eq!(error.code(), "failed");
-    }
-
-    #[test]
-    fn the_skill_frontmatter_names_roost_and_says_when_to_use_it() {
-        let rest = SKILL
-            .strip_prefix("---\n")
-            .expect("SKILL.md opens with frontmatter");
-        let (front, _) = rest.split_once("\n---\n").expect("the frontmatter closes");
-        let field = |key: &str| {
-            front
-                .lines()
-                .find_map(|line| line.strip_prefix(key)?.strip_prefix(": "))
-        };
-        assert_eq!(field("name"), Some("roost"));
-        let description = field("description").expect("a description");
-        // Quoted: it holds `: `, which bare YAML would read as a mapping.
-        let text = description
-            .strip_prefix('"')
-            .and_then(|d| d.strip_suffix('"'))
-            .unwrap_or_else(|| panic!("the description is not double-quoted: {description}"));
-        assert!(text.contains("Roost"), "{text}");
     }
 
     #[test]

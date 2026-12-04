@@ -4051,6 +4051,7 @@ dependencies = [
  "roost-ui-model",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -46,7 +46,7 @@ roostctl [--socket <PATH>] [--target <mac|linux|iced|session>] [--json] <COMMAND
 | `session start` / `stop` / `status` | Start, stop, or inspect the headless `roost-session` daemon |
 | `cli install` / `repair` / `uninstall` / `status` | Link this `roostctl` onto `PATH` for terminals outside Roost (macOS), or take the link away |
 | `rpc <op> [params]` | Call any IPC op directly by name, bypassing every named verb |
-| `skill` | Print the agent skill (`skills/roost/SKILL.md`), byte for byte as the plugin installs it |
+| `skill show` / `install` | Print the agent skill (`skills/roost/SKILL.md`) or one of its reference files, or install it where agents look (`~/.agents/skills/roost/`) |
 | `schema` | Print the wire's JSON Schema bundle (`docs/reference/api/roost-ipc.schema.json`), byte for byte |
 
 `--socket` overrides `ROOST_SOCKET`; one of the two must resolve to the running UI's socket. A
@@ -118,7 +118,9 @@ stdout:
 | `open` | `{"project", "tab", "created"}` — always, `--json` or not: an agent verb, not a human-typed one; see [`open`](#open) |
 | `rpc` | Not affected by the flag at all — see [`rpc`](#rpc) below |
 | `events` | Not affected either: always one JSON line per event — see [`events`](#events) |
-| `skill` | `{"topic": "roost", "format": "markdown", "content": "…"}` — always the same skill `--json` or not; see [`skill`](#skill) |
+| `skill show` | `{"topic", "format": "markdown", "content"}` — the same file it prints without the flag, `topic` naming it; see [`skill`](#skill) |
+| `skill install` | `{"skill", "version", "scope", "status", "dir", "link"?, "target"?, "files", "note"?}` — see [`skill install`](#skill-install) |
+| bare `skill` | Nothing: it prints help, which has no JSON form, so `skill --json` is a `usage` error naming `skill show --json` |
 | `schema` | Not affected by the flag at all: the printed file already is JSON — see [`schema`](#schema) |
 
 Without `--json`, every command prints what it always has. An error is
@@ -1129,22 +1131,142 @@ tab-resolution convenience.
 
 ## `skill`
 
-Print the agent skill — the same `skills/roost/SKILL.md` the [Claude
-Code plugin and `npx skills add`](../guides/agent-skill.md#install)
-install, byte for byte, so the binary and the published skill cannot
-disagree:
+The agent skill that teaches a coding agent to drive Roost with
+`roostctl`: `skills/roost/` in the repo, built into the binary. It
+follows the shared `cli-skills` convention that other agent CLIs
+(craze, parcel, nocturn) use, so every harness finds the same single
+copy on disk. Neither verb needs a running Roost: an agent reads the
+skill to learn how to find one.
 
 ```bash
-roostctl skill              # the skill as markdown, on stdout
-roostctl skill --json       # {"topic","format","content"}
+roostctl skill                      # help, exit 0
+roostctl skill show                 # SKILL.md as markdown, on stdout
+roostctl skill show --json          # {"topic","format","content"}
+roostctl skill install              # ~/.agents/skills/roost + a link in ~/.claude/skills
+roostctl skill install --no-claude  # ~/.agents/skills/roost only
+roostctl skill install --project    # ./.agents/skills/roost only
 ```
 
-Needs no running Roost — an agent reads the skill to learn how to find
-one. `--json` prints `{"topic": "roost", "format": "markdown",
-"content": "<the skill's markdown>"}`; without it, the raw markdown
-goes to stdout. See the [Agent Skill](../guides/agent-skill.md) guide
-for what the skill covers and how it relates to [Agent
-Hooks](../guides/agents.md).
+Bare `roostctl skill` prints its help and exits 0. That is the one
+command group where a bare call is not a `usage` error (see [Exit
+codes](#exit-codes)), because the convention says so for every CLI that
+ships a skill: an agent that runs it learns the two verbs in one step.
+`roostctl skill --json` with no subcommand is `usage` (exit 2), pointing
+at `skill show --json`. An unknown subcommand is `usage` with one fixed
+message that does not repeat the word given.
+
+Up to Roost 0.1.0, bare `roostctl skill` printed the skill itself; that
+is now `roostctl skill show`.
+
+### `skill show`
+
+```bash
+roostctl skill show [<reference>]
+```
+
+Prints `SKILL.md` from the copy built into this `roostctl`: byte for
+byte what [`skill install`](#skill-install) from the same binary writes.
+The [other install routes](../guides/agent-skill.md#install) fetch the
+repository's copy, which can be newer. With a name, it prints the
+reference file `references/<name>.md` instead. A name that is not one is
+`usage` (exit 2), and the message lists the names there are.
+
+`--json` prints `{"topic", "format": "markdown", "content"}`: `topic`
+is `roost` for `SKILL.md` and the reference's name otherwise, and
+`content` is the file's text. A reader that closes the pipe early
+(`roostctl skill show | head`) is not a failure.
+
+### `skill install`
+
+```bash
+roostctl skill install [--no-claude] [--project] [--claude] [--force] [--json]
+```
+
+Writes the skill into `~/.agents/skills/roost/`, where Codex, Cursor,
+Antigravity and craze look for skills, and makes `<claude dir>/skills/roost`
+a symlink to it for Claude Code. `<claude dir>` is `~/.claude`, or
+`$CLAUDE_CONFIG_DIR` when that is set (relative to `$HOME` if it is
+relative), the same directory Claude Code reads; with `--project` it is
+always `./.claude`. It writes only when you run it; Roost never runs it
+for you.
+
+| Flag | Effect |
+|---|---|
+| *(none)* | User scope: `~/.agents/skills/roost/` and the `<claude dir>/skills/roost` link |
+| `--no-claude` | Write only `~/.agents/skills/roost/`; neither create nor touch the link |
+| `--project` | Project scope: `./.agents/skills/roost/` in the current directory, and no `./.claude/skills/roost` link |
+| `--claude` | With `--project`, also link `./.claude/skills/roost`. The default already does in your home. Combined with `--no-claude` it is `usage` (exit 2) |
+| `--force` | Replace an unmanaged directory, a regular file or a foreign symlink at either destination. A symlink is replaced itself; what it points to is never deleted |
+| `--json` | Print the result as one JSON object on stdout, and a failure as the usual `{"error":{"code","message"}}` on stderr |
+
+The directory holds every file of the skill plus `.roostctl-managed`, a
+marker whose first line is `managed by roostctl skill install
+(<version>)` and whose other lines list the files that install wrote.
+The marker is how a later run tells its own copy from yours:
+
+- A missing or empty directory is installed without `--force`. One with
+  the marker and only the files the marker lists is replaced, or left
+  alone when it already matches byte for byte (`unchanged`). A non-empty
+  directory without a valid marker, one holding a file the marker does
+  not list, a marker that cannot be read (the message gives the cause),
+  a regular file and a symlink are refused unless `--force` is given.
+  The directory is checked again once it has been moved aside, so a file
+  written into it while the install ran is never deleted without
+  `--force`: the directory is put back and the install refused.
+- The link: a missing one is created, one that already resolves to the
+  skill directory is kept exactly as it is (even if its target is
+  absolute), a dangling one that names the skill directory's place is
+  recreated without `--force`, and anything else is refused unless
+  `--force` is given. A link this command creates is always relative,
+  computed against the real directory it lives in, so `~/.claude` may
+  itself be a symlink into a dotfiles repository. A link that does not
+  resolve to the skill directory fails the install.
+- Nothing is written until every check passes. A `.agents`, `.claude`
+  or `skills` that is a file is refused; under `--project` one that is a
+  symlink is refused too, so a repository cannot point the install
+  outside itself. Two destinations that are the same place, or where one
+  holds the other (`~/.claude/skills` a link to `~/.agents/skills`, or
+  `CLAUDE_CONFIG_DIR` pointing into `~/.agents`, say), are refused even
+  with `--force`: pass `--no-claude`.
+- The new copy is staged in the directory that holds `skills/` (so a
+  `skills/` that is a separate mount point fails, naming the rename
+  that could not cross it, and leaves nothing behind), swapped in with a
+  rename, and the old copy deleted only after the link is in place. A
+  failure after the swap puts both destinations back; if putting them
+  back fails too, the message says where the previous copy is.
+- If deleting an old copy fails once both destinations are in place, the
+  install still succeeds and `note` names the path left behind.
+
+`--json` prints:
+
+| Field | Meaning |
+|---|---|
+| `skill` | `roost` |
+| `version` | This `roostctl`'s version, which the marker records |
+| `scope` | `user` or `project` |
+| `status` | `installed` (nothing was there), `updated` (a file, the marker or the link changed), or `unchanged` |
+| `dir` | The skill directory, absolute |
+| `link` | The `skills/roost` link in the Claude directory, absolute. Absent when no link is managed (`--no-claude`, or `--project` without `--claude`) |
+| `target` | The link's stored target: relative for a link this command made, whatever it was for a link it kept. Absent with `link` |
+| `files` | The skill's files, relative to `dir`, not counting the marker |
+| `note` | Present only with something to say: that Claude Code already loads the skill from the Roost plugin as `roost:roost` (enabled in `<claude dir>/settings.json`, or handed to this tab through `CLAUDE_CODE_PLUGIN_DIRS`), so the link duplicates it, with the `rm` that removes it; or where a previous copy could not be deleted |
+
+A path that is not UTF-8 is printed with U+FFFD in place of the bytes
+that are not. Without `--json` it prints the status and the two paths,
+and the note, if any, on stderr.
+
+| Exit | When |
+|---|---|
+| 0 | Installed, updated or unchanged |
+| 1 | `failed`: a refusal (the message says what is there and to re-run with `--force`, or with `--no-claude` for overlapping destinations), `HOME` not an absolute path, or a write that failed |
+| 2 | `usage`: `--claude` with `--no-claude`, or an unknown flag |
+
+**After upgrading Roost, run the same install again**: the same flags,
+and for `--project` from the same directory. The installed copy does
+not follow the binary; the run reports `updated` and replaces it.
+Inside a Roost tab Claude Code needs none of this: its Roost plugin
+carries the skill, and the [Agent Skill](../guides/agent-skill.md)
+guide says when to pass `--no-claude`.
 
 ## `schema`
 
@@ -1367,8 +1489,10 @@ roostctl: <code>: <message>
 
 A command line clap refuses keeps clap's usage text after that line, and
 a command given no subcommand at all (`roostctl tab`) prints its help
-instead. `doctor` and `session status` still print their report on
-stdout when they fail.
+instead and exits 2. The exception is bare [`roostctl skill`](#skill),
+which prints its help and exits 0, as the `cli-skills` convention every
+skill-shipping CLI follows requires. `doctor` and `session status` still
+print their report on stdout when they fail.
 
 With `--json` (read off the raw command line even when parsing itself
 failed), the line is a JSON envelope instead:
@@ -1389,7 +1513,7 @@ failed), the line is a JSON envelope instead:
 | 1 | *the server's own* | The server refused the request; its code is passed through verbatim (`not-found`, `invalid-param`, `unknown-op`, …) |
 | 1 | `unsupported` | This server does not serve an op the command needs |
 | 1 | `checks-failed` | `doctor` found a failing check; the report itself is on stdout |
-| 1 | `failed` | Something on this machine outside the wire: a file that could not be written, a binary that could not be found, an unset `$HOME` |
+| 1 | `failed` | Something on this machine outside the wire: a file that could not be written, a binary that could not be found, an unset `$HOME`, or [`skill install`](#skill-install) refusing to replace what it did not write |
 | 3 | `not-running` | `session status` found no session running |
 | 4 | `timeout` | `wait`'s or `tab prompt`'s condition did not hold before `--timeout` |
 | 4 | `stalled` | `tab prompt` wrote the prompt and the tab reached no `running` within `--activity-timeout`. CLI-local: no server answers this code |
