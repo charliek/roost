@@ -80,6 +80,32 @@ roostctl tab dump --tab "$tab" --scrollback 200
 
 Without `--hold` the tab closes as soon as the command exits, taking its output with it. With `--hold` an interactive shell takes over afterwards and the output stays on screen. Without a command, the tab opens the default shell.
 
+The command after `--` does not run through the user's interactive shell, so it does not get the `PATH` their shell's startup files add (`~/.local/bin`, a version manager's shims): a bare `claude` or `codex` can fail with `not found`. Resolve the binary to an absolute path in your own shell first, as the next recipe does.
+
+### Start a coding agent in a tab
+
+Write the agent's task to a file rather than quoting a long prompt on the command line, then open a tab that runs the agent on it. For Claude Code, `--name` titles the session and `--remote-control` makes it reachable from the user's other devices; give both at launch, because typing them into a running session afterwards is fiddlier (see the next recipe):
+
+```bash roost-recipe
+claude=$(command -v claude) || exit 1
+out=$(roostctl open --project X --cwd "$PWD" --title worker-a --hold --no-activate --json -- sh -c 'exec "$0" --name worker-a --remote-control worker-a "$(cat "$1")"' "$claude" "$PWD/worker-a-task.md") || exit 1
+tab=$(printf '%s' "$out" | jq -er .tab.id) || exit 1
+roostctl wait --tab "$tab" --state running --timeout 120
+roostctl tab dump --tab "$tab" --scrollback 40
+```
+
+`wait --state running` confirms the agent started its turn; the dump shows the session's Remote Control URL. Keep each tab's id: every later command needs it.
+
+### Type a slash command into an agent
+
+Slash commands typed into a Claude Code tab run even while the agent is mid-turn. The Enter that follows can be swallowed: the command's completion menu takes the first `\r` as "accept the completion" instead of "submit". So send the text, wait until it shows at the prompt, then send Enter on its own, and send it again (at most three times) if the command's confirmation does not appear:
+
+```bash roost-recipe
+roostctl tab send --tab N --bytes '/rename worker-a'
+roostctl wait --tab N --text '/rename worker-a' --timeout 10
+roostctl tab send --tab N --bytes '\r'
+```
+
 ### Send input to a tab and wait
 
 A tab running a shell shows the line you type, and `wait --text` matches anywhere on the tab's current screen, a previous run's output included. So end the command with a marker unique to this run, split by quotes in the typed line so that only the output joins it. `sh -c` keeps the typed syntax the same whichever shell the tab runs, fish included:
@@ -131,6 +157,28 @@ roostctl notify --tab N --title 'Tests finished' --body 'make test exited 0'
 roostctl notify --tab "$ROOST_TAB_ID" --title 'Review ready' --body 'Findings are in REVIEW.md'
 ```
 
+### Coordinate several agent tabs
+
+To run several agents at once and coordinate them from your own tab, have each one report to you, and watch one event stream for the whole set.
+
+- **Workers report with `notify`** on the coordinator's tab, plus a line in a shared, append-only status file for the history. Tell each worker the coordinator's tab id and the title prefix to use. A first-class tab-to-tab message does not exist; `notify` to reach the coordinator and `tab send` to answer a worker are the pattern.
+- **Watch one stream, in the background, and wake on the first hit.** Wake on `needs_input` from a worker and on a notification on your own tab, never on `idle`: an agent tab goes `idle` every time a turn ends, which is every few minutes while it runs background work. Your own agent's notifications (Claude Code raises them titled `Claude Code` whenever it asks you something) land on your tab too, so filter them out by title:
+
+```bash roost-recipe
+set -o pipefail
+timeout 3h roostctl events | jq -c --unbuffered --arg tabs '^(11|12|13)$' --arg me "$ROOST_TAB_ID" 'select((.event == "tab.state_changed" and (.data.tab_id | test($tabs)) and .data.state == "needs_input") or (.event == "notification.fired" and .data.tab_id == $me and .data.title != "Claude Code"))' | head -n 1
+```
+
+- **Sweep for stalls on a timer as well.** An agent that ends its turn promising to resume later ("I'll pick this up when the rate limit resets") sits `idle` and never wakes itself, and nothing in the stream says so. List the set's long-idle tabs (`ownership.last_event_at` is the agent's last report, in Unix seconds) and nudge them:
+
+```bash roost-recipe
+roostctl tab list --json | jq -r --arg tabs '^(11|12|13)$' '.projects[].tabs[] | select((.id | test($tabs)) and .state == "idle" and (now - (.ownership.last_event_at // 0)) > 1800) | .id'
+```
+
+- **`running` can hide a dead wait.** A tab whose agent is blocked on a wait that will never end (a `while pgrep -f` loop that matches its own command line, say) still reads `running`. Compare its last progress line against the clock: an `agent_report.changed` event carries the agent's own one-line status in `.data.program_status.record.msg`.
+- **After the agent's account hits a usage limit**, its subagents die mid-task and can leave work uncommitted while the tab still reads `running`. Read the worker's `git status` and tell it what its dead subagent left. After the user switches accounts, Remote Control drops: run `/remote-control` again in every tab.
+- **Shared resources are yours to arbitrate.** Agents in separate git worktrees still share docker containers, dev ports and databases. Roost does not enforce any of this; give the workers a convention in their task, such as an atomic `mkdir` lock directory for a port-bound stack.
+
 ### Call an op no verb covers
 
 `rpc` calls an operation by name, with its params as a JSON object, and prints the result as JSON. It is for an op that `identify --json`'s `ops` lists and this `roostctl` has no verb for, such as one a newer Roost added. Today every op an agent needs has a verb, so prefer the verb. The line below only illustrates the call's shape, on an op the `identify` verb already covers; the wire format is at <https://charliek.github.io/roost/reference/ipc/>:
@@ -143,11 +191,12 @@ roostctl rpc identify '{}'
 
 ## Rules
 
+- Never run the bare `roost` binary: it is the desktop app, not the CLI. It starts a second UI, or without a display it crashes and can hold the session's state lock. `roostctl` is the CLI.
 - Always pass `--tab`. Without it, `notify`, `set-title`, `tab set-state`, `tab clear-notification`, `tab close`, `tab send`, `tab resize`, `tab focus`, `tab report`, `tab prompt`, and `tab take-size` act on `ROOST_TAB_ID`, which inside Roost is your own tab, and exit 2 when it is unset or empty. `tab dump` and `wait` also use `ROOST_TAB_ID` first, but when it is unset or empty they fall back to the UI's active tab, whichever tab the user last clicked.
 - Parse ids from `--json` output. Never derive them from sidebar order, tab titles, or examples.
 - Never pass `--focus` or run `tab focus` unless the user asked to switch tabs. Opening a tab with `--no-activate` leaves the user's selection where it was; without it, opening may select the tab. A server that does not know the flag (an old Roost) refuses `tab open` with `unknown-field`; no tab is opened then, so re-read `tab list --json` rather than assuming one exists.
 - Never close a tab or delete a project you did not open, unless the user explicitly asked.
-- A `wait` timeout does not prove the input was not delivered or the command did not run. Read the tab with `tab dump` before sending anything again.
+- A `wait` timeout does not prove the input was not delivered or the command did not run. Read the tab with `tab dump` before sending anything again. On a tab under heavy load (a parallel build, say) `wait --text` can also give up with "tab.dump did not answer"; retry it.
 - `rpc` is not a way around `--tab`. Use the named verb for anything a verb covers, and only put ids in `rpc` params that you parsed from JSON.
 - Never call the test seams `identify` may list (`app.*`, `tab.feed_*`, `tab.capture_pty_input`).
 - Do not run `roostctl session stop`, `roostctl agent install`, or `roostctl agent uninstall` unless the user asked for exactly that.
