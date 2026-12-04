@@ -448,6 +448,9 @@ pub(crate) mod fake {
         pub revision: u64,
         /// Tab id → state, all in project 1.
         pub tabs: BTreeMap<i64, &'static str>,
+        /// More of a tab's `tab.list` entry, by tab id: `ownership`,
+        /// `agent_lifecycle`, `program_status`, `password_input`.
+        pub tab_fields: BTreeMap<i64, Value>,
         /// `identify`'s whole result.
         pub identify: Value,
         /// What the subscribe ack names.
@@ -467,6 +470,8 @@ pub(crate) mod fake {
         /// kept for this op alone: which connection a write went out on,
         /// and in how many pieces, is what `tab prompt` is about.
         pub writes: Vec<(u64, String, Vec<u8>)>,
+        /// When each `tab.write` arrived, in the order of `writes`.
+        pub written_at: Vec<std::time::Instant>,
         subscribers: Vec<mpsc::UnboundedSender<Push>>,
         hook: Option<Hook>,
     }
@@ -491,6 +496,29 @@ pub(crate) mod fake {
                 "event": "tab.state_changed",
                 "data": { "tab_id": tab.to_string(), "state": state },
             }]));
+        }
+
+        /// Set `fields` and `state` on the tab, and commit them as a server
+        /// does an accepted report: its `agent_report.changed` and its
+        /// `tab.state_changed`, in one commit.
+        pub fn report(&mut self, tab: i64, state: &'static str, fields: Value) {
+            self.tabs.insert(tab, state);
+            let mut data = json!({
+                "tab_id": tab.to_string(),
+                "state": state,
+                "hook_active": false,
+            });
+            if let (Some(data), Some(fields)) = (data.as_object_mut(), fields.as_object()) {
+                data.extend(fields.clone());
+            }
+            self.tab_fields.insert(tab, fields);
+            self.commit(&json!([
+                { "event": "agent_report.changed", "data": data },
+                {
+                    "event": "tab.state_changed",
+                    "data": { "tab_id": tab.to_string(), "state": state },
+                },
+            ]));
         }
 
         pub fn retitle(&mut self, tab: i64) {
@@ -534,6 +562,7 @@ pub(crate) mod fake {
                     .unwrap_or_default();
                 let tab = params["tab_id"].as_str().unwrap_or_default().to_string();
                 self.writes.push((conn, tab, data));
+                self.written_at.push(std::time::Instant::now());
             }
             let mut hook = self.hook.take();
             if let Some(hook) = hook.as_mut() {
@@ -582,12 +611,19 @@ pub(crate) mod fake {
                 "tab.list" => Ok(json!({
                     "projects": [{
                         "id": "1", "name": "p", "cwd": "/", "position": 0, "created_at": 0,
-                        "tabs": self.tabs.iter().map(|(id, state)| json!({
-                            "id": id.to_string(), "project_id": "1", "title": "t", "cwd": "/",
-                            "state": state, "has_notification": false, "is_active": false,
-                            "user_titled": false, "position": 0, "created_at": 0,
-                            "last_active": 0, "hook_active": false,
-                        })).collect::<Vec<_>>(),
+                        "tabs": self.tabs.iter().map(|(id, state)| {
+                            let mut tab = json!({
+                                "id": id.to_string(), "project_id": "1", "title": "t",
+                                "cwd": "/", "state": state, "has_notification": false,
+                                "is_active": false, "user_titled": false, "position": 0,
+                                "created_at": 0, "last_active": 0, "hook_active": false,
+                            });
+                            let fields = self.tab_fields.get(id).and_then(Value::as_object);
+                            if let (Some(tab), Some(fields)) = (tab.as_object_mut(), fields) {
+                                tab.extend(fields.clone());
+                            }
+                            tab
+                        }).collect::<Vec<_>>(),
                     }],
                     "revision": self.revision - self.snapshot_behind,
                 })),
@@ -662,6 +698,7 @@ pub(crate) mod fake {
             let world = Arc::new(Mutex::new(World {
                 revision: 40,
                 tabs: BTreeMap::from([(7, "running")]),
+                tab_fields: BTreeMap::new(),
                 identify,
                 ack_id: id.to_string(),
                 session_id: id.to_string(),
@@ -670,6 +707,7 @@ pub(crate) mod fake {
                 instead: None,
                 log: Vec::new(),
                 writes: Vec::new(),
+                written_at: Vec::new(),
                 subscribers: Vec::new(),
                 hook: None,
             }));

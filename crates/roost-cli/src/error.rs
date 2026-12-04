@@ -35,6 +35,10 @@ pub enum CliError {
     /// answers this code, and exit 4 is shared with [`Self::Timeout`]
     /// because both mean "the condition did not hold in the time given".
     Stalled(String),
+    /// `tab prompt` found the tab waiting on a person — a permission,
+    /// trust or question block — or at a password prompt, and wrote
+    /// nothing. CLI-local, like [`Self::Stalled`].
+    Blocked(String),
     /// Something on this machine, outside the wire: a file that could not
     /// be written, a binary that could not be found, an unset `$HOME`.
     Failed(String),
@@ -52,6 +56,7 @@ impl CliError {
             | Self::Server { .. }
             | Self::Unsupported(_)
             | Self::ChecksFailed(_)
+            | Self::Blocked(_)
             | Self::Failed(_) => 1,
         }
     }
@@ -68,6 +73,7 @@ impl CliError {
             Self::NotRunning(_) => "not-running",
             Self::Timeout(_) => "timeout",
             Self::Stalled(_) => "stalled",
+            Self::Blocked(_) => "blocked",
             Self::Failed(_) => "failed",
         }
     }
@@ -84,6 +90,7 @@ impl CliError {
             | Self::NotRunning(message)
             | Self::Timeout(message)
             | Self::Stalled(message)
+            | Self::Blocked(message)
             | Self::Failed(message) => message,
         }
     }
@@ -291,6 +298,15 @@ mod tests {
     #[test]
     fn stalled_exits_4_under_its_own_code() {
         assert_row(&CliError::Stalled("no running".into()), 4, "stalled");
+    }
+
+    #[test]
+    fn blocked_exits_1_under_its_own_code() {
+        assert_row(
+            &CliError::Blocked("tab 9 is waiting on: permission: Trust this folder?".into()),
+            1,
+            "blocked",
+        );
     }
 
     #[test]

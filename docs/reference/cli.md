@@ -336,6 +336,7 @@ verb that needs no `if` around the `running` wait.
 ```bash
 roostctl tab prompt --tab 3 --timeout 600 'Summarize the failing tests.'
 roostctl tab prompt --tab 3 --no-timeout --until needs_input --json 'Fix it.'
+roostctl tab prompt --tab 3 --until running --timeout 15 --file brief.md
 ```
 
 **The sequence.** No new op — the verb is two `tab.write`s and the
@@ -344,15 +345,24 @@ race between them:
 
 1. Subscribe to the stream and fence it with a `tab.list` snapshot,
    exactly as [`wait`](#wait) does — **before** anything is written.
-2. `tab.write` the text, on the request connection that subscription
+2. **The block check**: if that snapshot shows the tab waiting on a
+   person or at a password prompt, exit 1 `blocked` with nothing
+   written (below), unless `--force`.
+3. `tab.write` the text, on the request connection that subscription
    checked the identity of.
-3. `tab.write` `\r` on that same connection, as a separate write, so an
-   input box that reads one write as a paste does not swallow the Enter
-   into the text.
-4. **The activity gate**: within `--activity-timeout`, or whatever
+4. `tab.write` `\r` on that same connection, as a separate write, **200 ms
+   after the text**. An app that reads the text and the Enter in one read
+   takes them as one paste, and an Enter inside a paste is not a submit;
+   right after a turn ends an agent can be too busy to read between two
+   back-to-back writes, and nothing on the wire says when it has read the
+   text, so the Enter waits a typing-speed beat. Once the text is written
+   the Enter always follows, even if `--timeout` runs out during the beat,
+   so the text is never left unsubmitted by the verb itself; the deadline
+   is checked at the next step.
+5. **The activity gate**: within `--activity-timeout`, or whatever
    `--timeout` has left, whichever is sooner, the tab must reach
    `running`. Otherwise exit 4 `stalled`.
-5. **The settled wait**: until the tab's state is one of `--until`.
+6. **The settled wait**: until the tab's state is one of `--until`.
    Then exit 0.
 
 Both writes go on the subscribed connection so the prompt and the wait
@@ -362,7 +372,9 @@ exactly what a `tab send` and a separate `wait --state running` can miss.
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `<text>` | positional | required | The prompt. Written as-is; Enter follows as a second write |
+| `<text>` | positional | — | The prompt. Written as-is; Enter follows as a second write, 200 ms later. Exactly one of this and `--file` (exit 2 otherwise) |
+| `--file` | path, or `-` for stdin | — | Read the prompt from a file. It must be UTF-8 and at most 256 KiB; CRLF is read as LF and one trailing newline is dropped, and what is left must not be empty — each of these is `usage` (exit 2). The prompt is read whole before anything is dialled and before the `--timeout` clock starts, so `--file -` waits for stdin's EOF first. The text then goes to the tab raw, like `<text>` |
+| `--force` | flag | `false` | Write even when the tab is waiting on a person or at a password prompt. Also the answer when a tab reads `waiting` with no dialog on screen (below) |
 | `--tab` | bare id | `$ROOST_TAB_ID` | Target tab; exits 2 with neither ([why](#which-tab-a-command-acts-on)). A host tab (`h<host>.<id>`) is refused |
 | `--activity-timeout` | float | `5.0` | How long the tab has to reach `running` after the prompt. Never outlasts `--timeout` |
 | `--until` | string, repeatable | `idle`, `needs_input` | A state the turn may settle in (`none`/`running`/`needs_input`/`idle`) |
@@ -377,6 +389,26 @@ was fenced has no start left to catch: the writes still go through
 (queueing a prompt behind the one running is the agent's business), the
 gate is skipped, the settled wait begins at once, and
 `started_after_ms` is `null`.
+
+**A tab waiting on a person is refused.** When the snapshot shows the
+tab's effective lifecycle as `waiting` — a permission, trust or question
+block — or its `password_input` flag set, the verb writes nothing and
+exits 1 `blocked`, naming the block: the program-status record's
+`kind: msg`, else the agent's `ownership.detail`, else "waiting for
+input" — `tab 9 is waiting on: permission: Trust this folder?`. The
+prompt's Enter would otherwise answer whatever is on screen, and a trust
+dialog's default is often "yes". A `failed` turn is **not** refused:
+prompting it is how a turn is retried. Answer the dialog with
+[`tab send`](#tab-open-close-send-resize-reorder-dump) after reading
+`tab dump` — a trust or permission dialog is the person's decision unless
+they delegated it — or pass `--force` to write anyway. The check is
+**best-effort**: it reads the snapshot taken before the first write, so a
+dialog that appears after that snapshot is not caught. It can also refuse
+a tab with no dialog on screen: `waiting` stays until something reports
+otherwise, so a tab set by hand with `tab set-state --state needs_input`,
+or an agent without status records whose dialog was dismissed, still
+reads `waiting`. `tab dump` shows which it is, and `--force` is the
+answer when nothing is waiting.
 
 **An agent that dies mid-turn settles in `none`**, not in the default
 `idle` or `needs_input`: once its process is gone, Roost releases it and
@@ -400,9 +432,10 @@ once, and only against the same process. The writes are never repeated.
 | Exit | When |
 |---|---|
 | 0 | The turn settled in one of `--until` |
-| 4 `stalled` | The tab reached no `running` within `--activity-timeout` of the prompt. The text and the Enter *were* written, so the turn may yet start — read the tab with `tab dump` before sending anything again |
+| 4 `stalled` | The tab reached no `running` within `--activity-timeout` of the prompt. The text and the Enter *were* written, so the turn may yet start — read the tab with `tab dump` before sending anything again. If it shows your text still sitting in the agent's input box (the agent took the Enter as part of a paste), send Enter on its own with `tab send --bytes '\r'` rather than prompting again |
 | 4 `timeout` | `--timeout` ran out, whether in the gate or in the settled wait. `--timeout` always wins over `--activity-timeout` and keeps its own code |
-| 2 `usage` | No `--tab` and no `ROOST_TAB_ID` (checked first, before the budget), a host `--tab`, a missing or non-positive `--timeout` with no `--no-timeout`, or a non-positive `--activity-timeout` |
+| 1 `blocked` | The tab is waiting on a person or at a password prompt; nothing was written. Pass `--force` to write anyway |
+| 2 `usage` | No `--tab` and no `ROOST_TAB_ID` (checked first, before the budget), a host `--tab`, a missing or non-positive `--timeout` with no `--no-timeout`, a non-positive `--activity-timeout`, both or neither of `<text>` and `--file`, or a `--file` that cannot be read, is not UTF-8, is over 256 KiB or holds an empty prompt |
 | 1 `unsupported` | This server serves no event stream |
 | 1 *the server's own* | Either `tab.write` was refused — `not-found` for a tab with no live PTY, say — passed through verbatim |
 | 1 `connection` | The stream was lost twice, the Roost serving the tab changed, or a call went unanswered for 30 s under `--no-timeout` |
@@ -467,7 +500,7 @@ it needs no quoting beyond what your own shell already did:
 | `$SHELL` | The tab runs | With `--hold` |
 |---|---|---|
 | `sh`, `bash`, `zsh`, `dash`, `ksh` | `$SHELL -i -c 'exec "$@"' $SHELL <cmd…>` | `$SHELL -i -c 'set +e; trap : INT; "$@"; trap - INT; exec "$0" -i' $SHELL <cmd…>` |
-| `fish` | `fish -i -c 'exec $argv' -- <cmd…>` | `fish -i -c 'exec /bin/sh -c $argv[1] $argv[2..]' -- '<the script above>' fish <cmd…>` |
+| `fish` | `fish -i -c 'exec $argv' -- <cmd…>` | `fish -i -c 'exec /bin/sh -c $argv[1] $argv[2..-1]' -- '<the script above>' fish <cmd…>` |
 
 The shell is picked by the basename of `$SHELL`, which must be an
 absolute path. In the `--hold` forms `set +e` keeps a startup file's
@@ -625,26 +658,40 @@ still land.
 
 ## `wait`
 
-Block until a tab reaches a condition, then exit `0` — the no-`sleep`
-synchronization primitive for scripts, tests and agents. At least one
-condition is required; when several are given, all must hold.
+Block until a tab, or the first of several, reaches a condition, then
+exit `0` — the no-`sleep` synchronization primitive for scripts, tests
+and agents. At least one condition is required. `--state` and `--text`
+must both hold when both are given; `--gone` with `--state` means "a
+listed state, or closed".
 
 ```bash
 roostctl wait --tab 5 --state idle            # until the agent state is idle
 roostctl wait --tab 5 --text 'BUILD OK'       # until the viewport contains a string
 roostctl wait --tab 5 --gone                  # until the tab is closed
 roostctl wait --tab 5 --state idle --no-timeout --json
+roostctl wait --tab 11,12 --tab 13 --state idle --state needs_input --gone --timeout 900
 ```
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `--state` | string | — | Wait until the tab's agent state equals this (`none`/`running`/`needs_input`/`idle`) |
-| `--text` | string | — | Wait until the viewport (via `tab.dump`) contains this substring. Pick a needle from command *output*, not the echoed command |
-| `--gone` | flag | `false` | Wait until the tab no longer exists. Cannot be combined with `--state` or `--text` |
+| `--state` | string, repeatable | — | Wait until the tab's agent state is one of these (`none`/`running`/`needs_input`/`idle`) |
+| `--text` | string | — | Wait until the viewport (via `tab.dump`) contains this substring. Pick a needle from command *output*, not the echoed command. One tab only: with more than one, `usage` (exit 2), since it polls `tab.dump` |
+| `--gone` | flag | `false` | Wait until the tab no longer exists. With `--state`, either ends the wait. Cannot be combined with `--text` |
 | `--timeout` | float | `5.0` | Give up after this many seconds, every call to the socket included. `0` checks once: exit `0` if the condition already holds, `4` if not. A value that is not a finite number of seconds (`inf`, `nan`), or too long to set a deadline by, is `usage` (exit 2), never "forever" |
 | `--no-timeout` | flag | `false` | Wait for as long as it takes. Cannot be combined with `--timeout` (exit 2) |
 | `--interval-ms` | int | `100` | How often `--text` re-reads the viewport |
-| `--tab` | bare id | `$ROOST_TAB_ID`, then the UI's active tab | Target tab. A host tab (`h<host>.<id>`) is refused with `usage` (exit 2): the stream is the local workspace's |
+| `--tab` | bare id, repeatable, comma lists | `$ROOST_TAB_ID`, then the UI's active tab | The tabs to watch, `--tab 11,12 --tab 13`. A duplicate is dropped, keeping its first position; an empty element (`11,,12`) is `usage` (exit 2). A host tab (`h<host>.<id>`) anywhere in the list is refused with `usage` (exit 2): the stream is the local workspace's |
+
+**Several tabs.** The wait ends when **any one** listed tab satisfies the
+conditions. It is one subscription, one fence and one snapshot for the
+whole set; a whole snapshot or commit is applied to every tab before a
+winner is chosen, and when several qualify at once the first in `--tab`
+order wins. A tab id that is not there never satisfies a state (not even
+`none`) and satisfies `--gone` at once; a watched tab that closes during a
+wait without `--gone` simply can no longer satisfy it. The check is
+level-triggered: a tab that already qualifies when the wait starts ends it
+at once. So a caller waiting on a set of workers lists only the tabs it is
+still waiting on, dropping each one it has handled.
 
 **Where it listens.** `wait` asks the UI's `identify` which socket owns
 the tabs, and follows that socket's [event stream](ipc.md#eventssubscribe)
@@ -691,7 +738,11 @@ between them), the sequence is retried three times and then exits 1
 `connection`.
 
 **Exits.** `0` once the condition holds; **4** (`timeout`) if `--timeout`
-elapses first, including while a backend switch in flight holds the wait off
+elapses first, with nothing on stdout. With several tabs the message names
+each with the state it was last seen in, `closed` for one that is not
+there: "timed out after 900s waiting for tabs 11 (running), 12 (closed)"
+(just the ids if it ran out before the first snapshot). It times out the
+same way while a backend switch in flight holds the wait off
 (re-checked every `--interval-ms`, never past the deadline) and inside a call
 the socket has not answered — "timed out after 1s waiting for tab 5
 (tab.dump did not answer)" — before plan 066 it exited 1, which a script
@@ -703,15 +754,60 @@ connection, not a condition still pending. 2 `usage` for a bad command line,
 including a `--timeout` that is not a finite number of seconds; 1 for
 everything in [Exit codes](#exit-codes).
 
+Without `--json`, a wait on several tabs, or on `--state` with `--gone`,
+prints one line naming the tab that ended it and how: `tab 12: idle`,
+`tab 12: gone`, or for `needs_input`, what the agent is waiting on when it
+said — `tab 12: needs_input (permission: trust this folder)`, from the
+program-status record's `kind: msg`, else the agent's `detail`, with any
+newline or other control character in that text printed as a space. So a
+coordinator that has narrowed its list to one worker still learns which of
+the two ended the wait. Any other wait on one tab prints nothing.
+
 With `--json`, success prints:
 
 ```json
-{"tab_id": "5", "satisfied": {"state": "idle", "text": null, "gone": null}, "after_ms": 812}
+{
+  "tab_id": "12",
+  "satisfied": {"state": "needs_input", "text": null, "gone": null},
+  "after_ms": 812,
+  "reason": "state",
+  "tabs": [
+    {"tab_id": "11", "exists": true, "state": "running", "lifecycle": "working",
+     "detail": "Bash", "status": null, "last_report_age_s": 4},
+    {"tab_id": "12", "exists": true, "state": "needs_input", "lifecycle": "waiting",
+     "detail": null,
+     "status": {"state": "blocked", "kind": "permission", "msg": "trust this folder"},
+     "last_report_age_s": 0}
+  ]
+}
 ```
 
-Each `satisfied` field is `null` unless its flag was given: `state` is the
-state the tab was seen in, `text` the needle that was found, `gone` is
-`true`. `after_ms` counts from the command's start, dialling included.
+`tab_id` is the tab that ended the wait. Each `satisfied` field is `null`
+unless its flag was given: `state` is the state the tab was seen in,
+`text` the needle that was found, `gone` is `true`. `after_ms` counts from
+the command's start, dialling included. `reason` is `gone` when the tab
+that ended the wait is closed, else `text` when `--text` was given, else
+`state`.
+
+`tabs` has one entry per watched tab, in `--tab` order (one entry for a
+one-tab wait), as the wait last saw it: built from the fenced `tab.list`
+snapshot and updated by `tab.state_changed`, `tab.closed`, `tab.opened`
+and `agent_report.changed` as they arrive.
+
+| Field | Meaning |
+|---|---|
+| `exists` | The tab is there |
+| `state` | Its agent state, `null` when it is not there |
+| `lifecycle` | The effective lifecycle (`inactive`/`working`/`waiting`/`finished`/`failed`): program status's when the tab has records, else the hook layer's. Unlike `state`, it tells `waiting` from `failed`. `null` when the tab is not there, or when it would not match `state`, which is what a Roost that sends no lifecycle axes looks like |
+| `detail` | The owning agent's `ownership.detail` |
+| `status` | The program-status record that decides the tab: `{state, kind, msg}`, `kind` and `msg` `null` when the program sent none |
+| `last_report_age_s` | Whole seconds since the later of the agent's last accepted report (`ownership.last_event_at`) and the record's `updated_at`, by this machine's clock and never negative |
+
+Every field the server did not send is `null`, so the shape holds against
+an older Roost. `last_report_age_s` is the age of the last report *this
+wait saw*: a harness can work for a long time without reporting, so an old
+report is a reason to look at the tab (`tab dump`), not proof that it is
+stuck.
 
 ## `events`
 
@@ -1588,6 +1684,7 @@ failed), the line is a JSON envelope instead:
 | 1 | `unsupported` | This server does not serve an op the command needs |
 | 1 | `checks-failed` | `doctor` found a failing check; the report itself is on stdout |
 | 1 | `failed` | Something on this machine outside the wire: a file that could not be written, a binary that could not be found, an unset `$HOME`, stdout that could not be written for a reason other than its reader closing, or [`skill install`](#skill-install) refusing to replace what it did not write |
+| 1 | `blocked` | `tab prompt` found the tab waiting on a person (a permission, trust or question block) or at a password prompt and wrote nothing; `--force` writes anyway. CLI-local: no server answers this code |
 | 3 | `not-running` | `session status` found no session running |
 | 4 | `timeout` | `wait`'s or `tab prompt`'s condition did not hold before `--timeout` |
 | 4 | `stalled` | `tab prompt` wrote the prompt and the tab reached no `running` within `--activity-timeout`. CLI-local: no server answers this code |

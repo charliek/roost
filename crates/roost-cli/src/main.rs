@@ -284,9 +284,16 @@ enum Cmd {
     Identify,
     /// Block until a tab reaches a condition, then exit 0 — the
     /// no-`sleep` synchronization primitive for scripts and tests. At least
-    /// one of `--state` / `--text` / `--gone` is required; when several are
-    /// given, all must hold. Exits 4 (`timeout`) if `--timeout` elapses
-    /// first.
+    /// one of `--state` / `--text` / `--gone` is required; `--state` and
+    /// `--text` must both hold when both are given, and `--gone` with
+    /// `--state` is "a listed state, or closed". Exits 4 (`timeout`) if
+    /// `--timeout` elapses first.
+    ///
+    /// Several tabs (`--tab 11,12 --tab 13`): the wait ends at the first
+    /// that satisfies the conditions, the first in `--tab` order on a tie.
+    /// A wait on several tabs, or on `--state` with `--gone`, prints one
+    /// line naming the tab and how it ended (`tab 12: idle`, `tab 12:
+    /// gone`); any other prints nothing. `--text` takes one tab.
     ///
     /// Event-driven where the tabs' socket streams its events: an
     /// in-process UI, or the local session `identify` names under
@@ -298,8 +305,10 @@ enum Cmd {
     /// carry across a local-backend switch or a restart, so either exits 1
     /// (`connection`), as do a second loss and a session that stops.
     ///
-    /// `--json` prints `tab_id`, `satisfied` (`state`, `text` and `gone`,
-    /// each `null` unless its flag was given) and `after_ms`.
+    /// `--json` prints `tab_id` (the tab that satisfied it), `satisfied`
+    /// (`state`, `text` and `gone`, each `null` unless its flag was
+    /// given), `after_ms`, `reason` (`state`, `text` or `gone`) and
+    /// `tabs`, each watched tab as last seen.
     Wait(wait::Args),
     /// Print the event stream, one JSON line per event, until it ends.
     ///
@@ -911,6 +920,11 @@ enum TabCmd {
     /// race-free form of `tab send` followed by `wait`. Needs `--tab` or
     /// `ROOST_TAB_ID`.
     ///
+    /// The Enter follows the text 200 ms later, so an agent busy for a
+    /// moment does not read the two as one paste; if a `stalled` prompt's
+    /// text still sits in the input box, send Enter alone with `tab send
+    /// --bytes '\r'` rather than prompting again.
+    ///
     /// The stream is subscribed and fenced **before** the writes, and
     /// both writes go on the connection that subscription checked the
     /// identity of — so a turn that starts and ends quickly cannot slip
@@ -923,6 +937,16 @@ enum TabCmd {
     /// **already running** when the stream was fenced has no start left
     /// to catch: the writes still go through, the gate is skipped, and
     /// `started_after_ms` is `null`.
+    ///
+    /// Writes nothing and exits 1 `blocked` when the snapshot taken before
+    /// the first write shows the tab waiting on a person (a permission,
+    /// trust or question block) or at a password prompt; `--force` writes
+    /// anyway. Best-effort: a dialog that appears after that snapshot is
+    /// not caught. And `waiting` stays until something reports otherwise,
+    /// so a tab can read it with no dialog on screen (after `tab
+    /// set-state --state needs_input`, or an agent without status records
+    /// whose dialog was dismissed): `tab dump` shows which, and `--force`
+    /// is the answer then.
     ///
     /// Exits 4 `stalled` when the tab reaches no `running` within
     /// `--activity-timeout`, 4 `timeout` when `--timeout` runs out, and
@@ -1410,7 +1434,7 @@ async fn run_on_ui(
                 );
             }
         }
-        Cmd::Wait(args) => return wait::run(ui, args, tab_env, json).await,
+        Cmd::Wait(args) => return wait::run(ui, &args, tab_env, json).await,
         Cmd::Events { tab } => return events::run(ui, tab).await,
         Cmd::Tab(TabCmd::Focus { tab }) => {
             let tab_id = require_tab(
@@ -3163,7 +3187,7 @@ fn shell_argv(
         (true, true) => out.extend([SHELL_HOLD_SCRIPT.into(), shell.to_string()]),
         (false, false) => out.extend(["exec $argv".into(), "--".into()]),
         (false, true) => out.extend([
-            "exec /bin/sh -c $argv[1] $argv[2..]".into(),
+            "exec /bin/sh -c $argv[1] $argv[2..-1]".into(),
             "--".into(),
             SHELL_HOLD_SCRIPT.into(),
             shell.to_string(),
@@ -3464,16 +3488,14 @@ mod tests {
         );
     }
 
-    /// fish's documentation for `-c`: "Evaluate the specified commands
-    /// instead of reading from the commandline, passing additional
-    /// positional arguments through `$argv`." There is no `$0` slot, so
-    /// the command's first word is `$argv[1]` without `--hold`; with it,
-    /// `$argv[1]` is `/bin/sh`'s hold script and `$argv[2]` is fish.
+    /// The command's words follow `--` as fish's `$argv`; with `--hold`,
+    /// `$argv[1]` is `/bin/sh`'s hold script and `$argv[2..-1]` its `$0`
+    /// and the command.
     #[test]
     fn shell_hands_fish_the_command_as_argv() {
         let fish = "/usr/local/bin/fish";
         let script = r#"set +e; trap : INT; "$@"; trap - INT; exec "$0" -i"#;
-        let hold = "exec /bin/sh -c $argv[1] $argv[2..]";
+        let hold = "exec /bin/sh -c $argv[1] $argv[2..-1]";
         assert_eq!(
             shell_launch(fish, false, false),
             words(&[
@@ -3634,7 +3656,9 @@ mod tests {
     /// Each shell starts in a session of its own through `setsid(1)` where
     /// there is one: an interactive shell takes over its controlling
     /// terminal, which would stop a suite run from a terminal with
-    /// SIGTTIN. Without `setsid(1)` (macOS) it is spawned directly.
+    /// SIGTTIN. Without `setsid(1)` (macOS) a shell is spawned directly,
+    /// so the cases run only when this process has no controlling
+    /// terminal (CI), and are skipped from a terminal.
     mod through_a_real_shell {
         use super::*;
         use std::process::{Command, ExitStatus, Stdio};
@@ -3823,7 +3847,22 @@ mod tests {
             assert_eq!(world.args(), words(&ARGS), "{name}");
         }
 
+        /// Why a real shell cannot run here without taking this process's
+        /// terminal: no `setsid(1)`, and a controlling terminal to take.
+        fn would_take_the_terminal() -> Option<&'static str> {
+            let terminal = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tty");
+            (!Path::new(SETSID).is_file() && terminal.is_ok())
+                .then_some("no setsid(1) to keep an interactive shell off this terminal")
+        }
+
         fn every_case(name: &str) {
+            if let Some(why) = would_take_the_terminal() {
+                eprintln!("skipped: {why}");
+                return;
+            }
             runs_the_command_found_through_the_startup_file(name);
             with_hold_runs_the_command_then_a_fresh_interactive_shell(name, false);
             if name != "fish" {
@@ -6883,15 +6922,19 @@ mod tests {
     }
 
     /// What makes a recipe line that clap accepts wrong to teach: the
-    /// `skill` group parses a bare call and any subcommand word.
-    fn recipe_refusal(args: &Args) -> Option<&'static str> {
+    /// `skill` group parses a bare call and any subcommand word, and
+    /// `wait` refuses combinations clap lets through.
+    fn recipe_refusal(args: &Args) -> Option<String> {
         match &args.command {
             Cmd::Skill { cmd: None } => {
-                Some("bare `skill` prints help; `skill show` prints the skill")
+                Some("bare `skill` prints help; `skill show` prints the skill".into())
             }
             Cmd::Skill {
                 cmd: Some(SkillCmd::Unknown(_)),
-            } => Some("not a `skill` subcommand"),
+            } => Some("not a `skill` subcommand".into()),
+            Cmd::Wait(wait) => wait::check(wait)
+                .err()
+                .map(|refused| refused.message().to_string()),
             _ => None,
         }
     }
@@ -6903,6 +6946,35 @@ mod tests {
             assert!(recipe_refusal(&args).is_some(), "{argv:?}");
         }
         for argv in [&["skill", "show"][..], &["skill", "install"], &["identify"]] {
+            let args = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(recipe_refusal(&args), None, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_recipe_with_a_wait_run_would_refuse_is_refused() {
+        for argv in [
+            &["wait", "--tab", "7", "--gone", "--text", "x"][..],
+            &["wait", "--tab", "7,8", "--text", "x"],
+            &["wait", "--tab", "7,,8", "--state", "idle"],
+            &["wait", "--tab", "7"],
+        ] {
+            let args = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(recipe_refusal(&args).is_some(), "{argv:?}");
+        }
+        for argv in [
+            &[
+                "wait",
+                "--tab",
+                "7,8",
+                "--state",
+                "idle",
+                "--state",
+                "needs_input",
+                "--gone",
+            ][..],
+            &["wait", "--tab", "7", "--text", "x"],
+        ] {
             let args = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             assert_eq!(recipe_refusal(&args), None, "{argv:?}");
         }
