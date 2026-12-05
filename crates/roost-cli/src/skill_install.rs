@@ -195,11 +195,18 @@ fn shell_word(path: &Path) -> String {
 }
 
 fn plugin_note(link: &Path) -> String {
-    format!(
-        "Claude Code already loads this skill from the Roost plugin as `roost:roost`; remove \
-         the duplicate with `rm {}` and pass `--no-claude` next time.",
-        shell_word(link)
-    )
+    let loaded = "Claude Code already loads this skill from the Roost plugin as `roost:roost`";
+    // A path that is not UTF-8 has no exact spelling to print in a command.
+    match link.to_str() {
+        Some(_) => format!(
+            "{loaded}; remove the duplicate with `rm {}` and pass `--no-claude` next time.",
+            shell_word(link)
+        ),
+        None => format!(
+            "{loaded}; remove the duplicate link at {} and pass `--no-claude` next time.",
+            link.display()
+        ),
+    }
 }
 
 fn no_claude_dir_note(claude_root: &Path) -> String {
@@ -459,7 +466,10 @@ fn install(
                 // anything can still write to it; the moved copy is ours
                 // alone, so this second look is the one that counts.
                 if !args.force && canon_state != Canon::Replace {
+                    let moved_a_dir =
+                        fs::symlink_metadata(&aside.path).is_ok_and(|meta| meta.is_dir());
                     let why = match inspect(&aside.path, &marker, env.files) {
+                        _ if !moved_a_dir => Some("is no longer a directory".to_string()),
                         Ok(Inspection::Unmanaged(why)) => Some(why),
                         Err(e) => Some(format!("cannot be inspected ({e})")),
                         Ok(_) => None,
@@ -611,16 +621,19 @@ fn make_link(
         }
         let aside =
             Aside::take(link, stage_parent, "oldlink").map_err(|e| e.message().to_string())?;
-        // Without `--force` the pre-flight only lets a link through, and
-        // as with the skill directory the moved entry is the look that
-        // counts.
-        let still_a_link =
-            fs::symlink_metadata(&aside.path).is_ok_and(|meta| meta.file_type().is_symlink());
-        if !force && !still_a_link {
+        // Without `--force` the pre-flight only lets through a link to
+        // the skill's own slot, and as with the skill directory the
+        // moved entry is the look that counts.
+        let still_ours = fs::read_link(&aside.path).is_ok_and(|target| {
+            same_dir(&claude_skills.join(&target), canon)
+                || names_slot(&target, claude_skills, canon)
+        });
+        if !force && !still_ours {
             let refusal = format!(
-                "{} changed during the install: it is no longer a link; re-run with --force to \
-                 replace it",
-                link.display()
+                "{} changed during the install: it is no longer a link to {}; re-run with \
+                 --force to replace it",
+                link.display(),
+                canon.display()
             );
             return Err(match aside.restore(link) {
                 Ok(()) => refusal,
@@ -1009,19 +1022,24 @@ fn physical(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Does the dangling link at `link` name `canon`'s slot? Only a target
-/// whose `..` all come first is judged, so a missing directory cannot be
-/// stepped over by `missing/../`.
+/// Does the dangling link at `link` name `canon`'s slot?
 fn targets_slot(link: &Path, canon: &Path) -> bool {
-    let Ok(target) = fs::read_link(link) else {
-        return false;
-    };
+    match (fs::read_link(link), link.parent()) {
+        (Ok(target), Some(dir)) => names_slot(&target, dir, canon),
+        _ => false,
+    }
+}
+
+/// Does `target`, read from a link in `dir`, name `canon`'s slot? Only a
+/// target whose `..` all come first is judged, so a missing directory
+/// cannot be stepped over by `missing/../`.
+fn names_slot(target: &Path, dir: &Path, canon: &Path) -> bool {
     let base = if target.is_absolute() {
         PathBuf::from("/")
     } else {
-        match link.parent().map(fs::canonicalize) {
-            Some(Ok(base)) => base,
-            _ => return false,
+        match fs::canonicalize(dir) {
+            Ok(base) => base,
+            Err(_) => return false,
         }
     };
     let mut joined = base;
@@ -1574,6 +1592,29 @@ mod tests {
         assert_eq!(installed.status, "updated");
         assert!(same_dir(&world.link(), &world.canon()));
 
+        // A link retargeted after the pre-flight is not replaced.
+        let world = World::with_claude();
+        world.install(&user(), V1).expect("install");
+        fs::remove_dir_all(world.canon()).expect("the skill went away");
+        let link = world.link();
+        let retarget = |step: Step| {
+            if step == Step::SkillPlaced {
+                fs::remove_file(&link)?;
+                symlink("../../elsewhere", &link)?;
+            }
+            Ok(())
+        };
+        assert_refused(
+            install(&user(), &world.env(V1), &retarget),
+            "is no longer a link to",
+        );
+        assert_eq!(
+            fs::read_link(world.link()).expect("kept"),
+            Path::new("../../elsewhere")
+        );
+        assert!(fs::symlink_metadata(world.canon()).is_err(), "rolled back");
+        assert!(world.leftovers().is_empty(), "{:?}", world.leftovers());
+
         // A dangling link to anywhere else is still foreign.
         let world = World::new();
         fs::create_dir_all(world.link().parent().expect("parent")).expect("skills");
@@ -1887,6 +1928,27 @@ mod tests {
     }
 
     #[test]
+    fn a_symlink_that_replaces_the_skill_directory_after_the_preflight_is_kept() {
+        let world = World::new();
+        world.install(&user(), V1).expect("v1");
+        let canon = world.canon();
+        let elsewhere = canon.with_file_name("moved");
+        let swap = |step: Step| {
+            if step == Step::SkillStaged {
+                fs::rename(&canon, &elsewhere)?;
+                symlink(&elsewhere, &canon)?;
+            }
+            Ok(())
+        };
+        assert_refused(
+            install(&user(), &world.env(V2), &swap),
+            "is no longer a directory",
+        );
+        assert_eq!(fs::read_link(world.canon()).expect("kept"), elsewhere);
+        assert_tree(&elsewhere, V1, "9.9.9");
+    }
+
+    #[test]
     fn scratch_names_another_process_holds_are_never_removed() {
         let world = World::new();
         let parent = world.home.join(".agents");
@@ -1914,6 +1976,20 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[test]
+    fn the_plugin_note_prints_no_command_for_a_path_it_cannot_spell() {
+        let spelled = plugin_note(Path::new("/h/.claude/skills/roost"));
+        assert!(
+            spelled.contains("`rm /h/.claude/skills/roost`"),
+            "{spelled}"
+        );
+        let lossy = plugin_note(Path::new(OsStr::from_bytes(b"/h\xff/.claude/skills/roost")));
+        assert!(!lossy.contains("rm "), "{lossy}");
+        assert!(lossy.contains("--no-claude"), "{lossy}");
+    }
+
+    // APFS refuses a name that is not UTF-8, so the path cannot exist there.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_path_that_is_not_utf8_still_serializes() {
         let world = World::new();

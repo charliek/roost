@@ -48,7 +48,11 @@ the procedure for one agent running several others in tabs and coordinating
 them ([Coordinating Agents](docs/guides/coordinating-agents.md)). Install Roost
 (above) first, since the skill drives it; then one command installs the skill
 for Codex, Cursor, Antigravity, craze and Claude Code alike, and
-`roostctl skill show` prints it:
+`roostctl skill show` prints it. It needs `roostctl` on your `PATH`; on a
+Mac, `/Applications/Roost.app/Contents/Resources/bin/roostctl cli install`
+puts it there.
+The Claude Code link is made only where Claude Code's own directory
+(`~/.claude`) already exists; `--claude` makes it regardless:
 
 ```bash
 roostctl skill install    # run it again after upgrading Roost

@@ -1434,7 +1434,7 @@ The marker is how a later run tells its own copy from yours:
 | `link` | The `skills/roost` link in the Claude directory, absolute. Absent when no link is managed: `--no-claude`, `--project` without `--claude`, or a home where `<claude dir>` does not exist |
 | `target` | The link's stored target: relative for a link this command made, whatever it was for a link it kept. Absent with `link` |
 | `files` | The skill's files, relative to `dir`, not counting the marker |
-| `note` | Present only with something to say: that `<claude dir>` does not exist, so no link was made, and how to make it; that Claude Code already loads the skill from the Roost plugin as `roost:roost` (enabled in `<claude dir>/settings.json`, or handed to this tab through `CLAUDE_CODE_PLUGIN_DIRS`), so the link duplicates it, with the `rm` that removes it; or where a previous copy could not be deleted |
+| `note` | Present only with something to say: that `<claude dir>` does not exist, so no link was made, and how to make it; that Claude Code already loads the skill from the Roost plugin as `roost:roost` (enabled in `<claude dir>/settings.json`, or handed to this tab through `CLAUDE_CODE_PLUGIN_DIRS`), so the link duplicates it, with the `rm` that removes it (no command is printed for a path that is not UTF-8); or where a previous copy could not be deleted |
 
 A path that is not UTF-8 is printed with U+FFFD in place of the bytes
 that are not. Without `--json` it prints the status and the two paths,

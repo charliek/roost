@@ -184,7 +184,7 @@ an agent that speaks it is heard the moment it starts.
 | Grok CLI (1.0.70 or later) | yes | `grok` (1.0.77 or later), `grok-build` before |
 | crush | yes | `crush` |
 | pi | yes | `pi` |
-| Antigravity CLI | yes | `antigravity` |
+| Antigravity CLI (checked with 1.5.24) | yes | `antigravity` |
 | cursor-agent, OpenCode (1.19) | no — hooks only | |
 
 What it gives you, beside the hooks:
