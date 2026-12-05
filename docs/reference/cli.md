@@ -1001,19 +1001,19 @@ roostctl palette dismiss
 
 ## `agent` subcommands
 
-Which coding agents Roost connects, and the file entries it writes for
-the one agent it still connects by file (Cursor). Every verb but one
-reads and writes dotfiles directly and works with nothing running; bare
-`agent set` is the exception — it dials the running UI, because only the
-UI can reach the hosts this machine is connected to.
+Which coding agents Roost connects, the retire of the file entries an
+older release wrote, and the explicit verbs that write or remove an
+agent's entries. Every verb but one reads and writes dotfiles directly
+and works with nothing running; bare `agent set` is the exception — it
+dials the running UI, so its Agent Integration card shows the change.
 
 ```bash
 roostctl agent status [--json]                # per agent: delivery, switch, Claude policy, retire, leftovers
-roostctl agent ensure [--json] [--startup]    # the retire if due, then reconcile Cursor's file
-roostctl agent set claude,codex,cursor [--json]  # via the running UI: the switches here, raise every connected host
-roostctl agent set claude,cursor --local      # write the switches here directly
-roostctl agent set off --local                # every agent off, and Cursor's entries out
-roostctl agent install cursor                 # or --all; writes an agent's file entries regardless
+roostctl agent ensure [--json]                # the retire, if it is due
+roostctl agent set claude,codex [--json]      # via the running UI: write the switches here
+roostctl agent set claude --local             # write the switches here directly
+roostctl agent set off --local                # every agent off
+roostctl agent install codex                  # or --all; writes an agent's file entries regardless
 roostctl agent uninstall cursor               # or --all
 ```
 
@@ -1021,52 +1021,49 @@ roostctl agent uninstall cursor               # or --all
 installed, whether it is switched on, how Roost connects it, and what
 the retire did. `--json` carries, per agent: `on`; `delivery` — `env`
 (Claude Code, OpenCode: a plugin in the tab environment), `7501` (Codex,
-Grok: the agent's own reports), `file` (Cursor), or `none` while the
-agent is switched off or Claude's plugin policy keeps the plugin out;
-`policy` for Claude (`{"state": "allowed" | "blocked" | "unknown" |
-"not-installed" | "unchecked", "detail": …}`, or `null` when nothing has
-been recorded); `retired` (`version`, `at`, `complete`, `backups`, and
-`leftovers` with `file`, `event` and `reason`); and `came_back`. The
-older fields (`present`, `wired`, `entries_on_disk`, `up_to_date`,
-`allowed`, `files`, `skipped`, `warnings`) describe the agent's file
-entries, which matter now only for Cursor and for leftovers.
+Grok: the agent's own reports), `retired` (Cursor, which Roost no
+longer connects), or `none` while the agent is switched off or Claude's
+plugin policy keeps the plugin out; `policy` for Claude (`{"state":
+"allowed" | "blocked" | "unknown" | "not-installed" | "unchecked",
+"detail": …}`, or `null` when nothing has been recorded); `retired`
+(`version`, `at`, `complete`, `backups`, and `leftovers` with `file`,
+`event` and `reason`); and `came_back`. The older fields (`present`,
+`wired`, `entries_on_disk`, `up_to_date`, `allowed`, `files`, `skipped`,
+`warnings`) describe the agent's file entries, which matter now only for
+leftovers and for entries written by `agent install`.
 
-`ensure` first runs the [retire](../guides/agents.md#upgrading-the-retire)
-if it is due: the entries an older release wrote for agents Roost no
-longer connects by file come out, each changed file backed up first,
-and only what Roost can prove it wrote. It waits while this machine's
-tabs run on a `roost-session`, which retires at its own start. Then it
-reconciles Cursor's file to the switches: bare `ensure` wires or removes
-it; `--startup`, the shape a UI launch runs, never removes anything. The
-JSON outcome carries the retire under `retire` (`deferred`, `retired`,
-`leftovers`, `errors`, `key_error`).
+`ensure` runs the [retire](../guides/agents.md#upgrading-the-retire) if
+it is due: the entries an older release wrote come out, Cursor's
+included, each changed file backed up first, and only what Roost can
+prove it wrote. It waits while this machine's tabs run on a
+`roost-session`, which retires at its own start. Nothing is wired. The
+JSON outcome keeps the older shape, an empty outcome beside the retire
+under `retire` (`deferred`, `retired`, `leftovers`, `errors`,
+`key_error`). `--startup`, which a release before this one ran at
+launch, is still accepted and changes nothing.
 
 `set <list|off>` sets the switches from a terminal: the argument is a
-comma list of agent names (`claude`, `codex`, `grok`, `cursor`,
-`opencode`) or the literal `off`, and an unrecognised name refuses the
-whole list rather than narrowing it silently. It writes
-[`agent-integration`](config.md#agent-integration) with every agent on
-or off as listed, narrows [`agent-hooks`](config.md#agent-hooks) to the
-file agents in the list, and wires or removes Cursor's entries to match.
+comma list of agent names (`claude`, `codex`, `grok`, `opencode`) or the
+literal `off`, and an unrecognised name refuses the whole list rather
+than narrowing it silently; so does `cursor`, which has no switch. It
+writes [`agent-integration`](config.md#agent-integration) with every
+agent on or off as listed, and [`agent-hooks`](config.md#agent-hooks)
+as `off`. No agent's file is touched.
 
 Bare `set` puts [`agent.set_hooks`](ipc.md#agentset_hooks) to the
-running UI, which does the above here and raises every **connected
-non-localhost** host with the same list in the same call. It prints
-where the keys landed, what changed here, and one line per host
-(`--json` prints the op's reply verbatim), and exits non-zero if
-anything failed here or a host could not be asked. `set <list|off>
---local` writes this machine's keys directly instead, with nothing
-running, and reaches no host at all.
+running UI, which writes the same keys and updates its card. It prints
+where the keys landed (`--json` prints the op's reply verbatim). `set
+<list|off> --local` writes this machine's keys directly instead, with
+nothing running. Neither reaches a host: each machine keeps its own
+switches.
 
 `agent install` and `agent uninstall` take an agent name or `--all`.
 `install` writes the named agents' file entries whatever the switches
-say — for an agent you run outside Roost tabs, say; inside a Roost tab
-Claude Code then gets its hooks twice — and unions them into
-`agent-hooks`. `uninstall` removes any handler whose command is Roost's,
-the looser rule an explicit request may use, and narrows `agent-hooks`,
-spelling the result `off` when nothing would be left. For Cursor it also
-writes `-cursor` into `agent-integration`, so the next start does not
-wire it again; the other agents keep their switches.
+say — for an agent you run outside Roost tabs, or the legacy Cursor CLI;
+inside a Roost tab Claude Code then gets its hooks twice. Its `--all`
+means the agents Roost connects, not Cursor. `uninstall` removes any
+handler whose command is Roost's, the looser rule an explicit request
+may use; its `--all` includes Cursor. Neither changes the switches.
 
 See the [Agent integration](../guides/agents.md) guide for the
 mechanism, the retire, and what each agent gets.
@@ -1547,7 +1544,7 @@ judge a *tab* fact unless the selected tab is doctor's own tab.
 | `session` | process | Is a session running at a socket path this build no longer uses (`session.old_path`)? A warn names each one and the `session stop --old-path` fix; skipped, saying why, where the probe may not run (an override or test mode is in effect) |
 | `claude` | process (`claude.observed` is tab-scoped) | Is `claude` on `PATH`, does `~/.claude/settings.json` parse, is any Roost hook command still in it (Claude connects through the tab environment, so one left there doubles every event, and doctor says how to remove it), has this tab actually seen a Claude hook fire? Doctor never asks for Roost's hooks in that file — see the `agents` section below for how each agent is connected |
 | `cli` | process | Does a bare `roostctl` on `PATH` run this `roostctl` (`cli.on_path`)? A warn names both paths when `PATH` finds another one, says how to [link it](#cli-subcommands) when there is none, and reports a `roostctl` link whose app is gone |
-| `agents` | process (the `owning` checks are tab-scoped) | Is `$ROOST_AGENT_HOOK` set and executable from this tab; per agent (claude, codex, grok, cursor, opencode), is Roost's hook entry present and at the current integration version, and does that source currently own a tab on this UI; for codex, does its `trusted_hash` on disk match what codex would compute; is a legacy `~/.config/roost/claude-settings.json` or shell alias still lying around? See the [Agent integration](../guides/agents.md) guide |
+| `agents` | process (the `owning` checks are tab-scoped) | Is `$ROOST_AGENT_HOOK` set and executable from this tab; per agent (claude, codex, grok, opencode), how it is connected, whether an old Roost entry is still in its file, and does that source currently own a tab on this UI; for the retired Cursor, whether Roost's entries are still in its `hooks.json`; for codex, does its `trusted_hash` on disk match what codex would compute; is a legacy `~/.config/roost/claude-settings.json` or shell alias still lying around? See the [Agent integration](../guides/agents.md) guide |
 
 Every entry carries a stable `id` (`env.tab_id`, `ui.socket`,
 `shell.marks_capability`, `claude.hook_command`, …) and a `kind`: `check`
@@ -1657,10 +1654,9 @@ Agents (process)
   skipped agent.codex.owning       unavailable (no tab.list from a running UI)
   ok      agent.grok.wired         reports over OSC 7501; nothing written
   skipped agent.grok.owning        unavailable (no tab.list from a running UI)
-  ok      agent.cursor.wired       wired@v3
-  skipped agent.cursor.owning      unavailable (no tab.list from a running UI)
   ok      agent.opencode.wired     connected through the tab environment; nothing written · old entries retired (v4) · backup ~/.config/roost/agent-backups/…
   skipped agent.opencode.owning    unavailable (no tab.list from a running UI)
+  ok      agent.cursor.wired       no longer connected (its CLI is Grok Build now); old entries retired (v4) · backup ~/.config/roost/agent-backups/…
 
 • 2 issues found — exit 1 (https://charliek.github.io/roost/reference/cli/#exit-codes):
     ✗ ui.socket    → https://charliek.github.io/roost/reference/cli/#environment
@@ -1668,13 +1664,12 @@ Agents (process)
 ```
 
 Paths are this machine's own (`/Users/charliek/...`) — expect your own
-absolute paths, not these. Only Cursor is wired by a file of its own, so
-only its `agent.cursor.wired` reports a `wired@v` version: the other four
-say how they connect and that nothing was written, plus "old entries
-retired" on a machine whose earlier file entries the upgrade took out.
-An agent whose config directory doesn't exist at all shows `skipped: not
-installed` instead. Cursor present and switched off, its default, shows
-`skipped` and how to turn it on; switched on but not wired, `warn`.
+absolute paths, not these. Each agent says how it connects and that
+nothing was written, plus "old entries retired" on a machine whose
+earlier file entries the upgrade took out. An agent whose config
+directory doesn't exist at all shows `skipped: not installed` instead.
+Cursor, retired, is `ok` once its entries are gone and `warn` while
+Roost's entries are still in `~/.cursor/hooks.json`.
 
 `--json` carries the same facts as JSON — a top-level `schema_version: 2`,
 an explicit `exit_code` (so a script never has to re-derive "did

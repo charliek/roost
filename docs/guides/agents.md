@@ -11,17 +11,13 @@ them without editing their settings files**:
   is written under `~/.claude` or `~/.config/opencode`.
 - **Codex and Grok** report their own status to the terminal over [OSC
   7501](#program-status-osc-7501). Roost installs nothing for them. So do
-  crush and pi.
-- **Cursor** (cursor-agent) reads its turn-end hook only from its own
-  `~/.cursor/hooks.json`, so it is the one agent Roost connects by
-  writing a file. That is an opt-in, off until you turn it on. Without
-  it, Roost still shows that Cursor is running ([agents known by
-  name](#agents-known-by-name)).
+  Antigravity (`agy`), crush and pi.
+- **Cursor** is retired: updating `cursor-agent` installs Grok Build,
+  which reports over OSC 7501 as Grok
+  ([Cursor is Grok Build now](#cursor-is-grok-build-now)).
 
-All of these are on by default except Cursor, with no question asked.
-Roost shows a card at startup only when it has something to ask: Cursor
-is installed and you have not answered yet ([The Agent Integration
-card](#the-agent-integration-card)). Each agent has an off switch.
+All of these are on by default, with no question asked, and each has an
+off switch ([The Agent Integration card](#the-agent-integration-card)).
 
 Upgrading from a release that wrote hook entries into the agents' files
 removes those entries once, automatically, keeping a backup, and only
@@ -44,7 +40,7 @@ What differs is where each signal comes from:
 | Claude Code | `claude` | the `roost` plugin folder named in `CLAUDE_CODE_PLUGIN_DIRS`; nothing written to `~/.claude` (needs Claude Code 2.1.280 or newer) | `PermissionRequest` (immediate); the `Notification` types `agent_needs_input` and `elicitation_dialog` also set it, unconditionally | `Stop` | none — the post-turn `idle_prompt` notification is the only later signal, guarded so it can't overwrite a real `waiting`/`failed` |
 | Codex | `codex` | OSC 7501, built in; nothing installed. Older releases wrote `~/.codex/hooks.json` + `[hooks.state]` in `config.toml` | `PermissionRequest` | `Stop` | `Interrupt` |
 | Grok | `grok` | OSC 7501, built in; nothing installed. Older releases wrote `$GROK_HOME/hooks/roost.json` | `Notification` `notificationType: permission_prompt` | `Stop` on its first fire; a fire with `stopHookActive: true` (a blocking Stop gate already continued the turn) keeps `working` instead, and the `idle_prompt` Notification settles it | `StopCancelled` |
-| cursor-agent | `cursor` | opt-in: Roost's entries merged into `~/.cursor/hooks.json` beside your own hooks (cursor-agent reads user hooks only there, so `$CURSOR_CONFIG_DIR` does not move it) | none — an accepted gap, see [Per-agent caveats](#per-agent-caveats) | `stop` | `stop` (same event as turn-end; see caveats) |
+| legacy cursor-agent | `cursor` | retired; only an explicit `roostctl agent install cursor` writes `~/.cursor/hooks.json` | none — an accepted gap, see [Per-agent caveats](#per-agent-caveats) | `stop` | `stop` (same event as turn-end; see caveats) |
 | OpenCode | `opencode` | a plugin named in `OPENCODE_CONFIG_CONTENT`; nothing written to `~/.config/opencode` | `permission.asked` / `question.asked` | `session.idle` | `session.error` |
 | craze | `craze` | none — craze reports directly, no hook install | a permission, question or plan card is open | turn end → `finished`, banner body "Turn complete" | Esc → `finished` with attention cleared |
 
@@ -53,11 +49,12 @@ file entries delivered; today both report over OSC 7501 instead. A
 `StopFailure` from such an entry maps to `failed`, its banner body
 carrying the agent's `errorDetails` (or `error_details`) verbatim.
 
-Claude and cursor also load hooks from `~/.claude/settings.json`
-themselves (grok can be configured to, and cursor always does via its
-`claudeUserHooks`), so both adapters positively reject any payload that
-carries the other's telltale fields rather than relying on which file it
-came from — see [Per-agent caveats](#per-agent-caveats).
+Claude and the legacy cursor-agent also load hooks from
+`~/.claude/settings.json` themselves (grok can be configured to, and the
+legacy cursor-agent always does via its `claudeUserHooks`), so both
+adapters positively reject any payload that carries the other's telltale
+fields rather than relying on which file it came from — see [Per-agent
+caveats](#per-agent-caveats).
 
 [craze](https://github.com/charliek/craze) is the first entry that needs
 no hook install at all: it is the process driving the agent over ACP
@@ -242,22 +239,13 @@ each tab ([`ipc.md`](../reference/ipc.md#tabprogram_status-osc-7501)).
 
 Which agents Roost connects is one `config.conf` key,
 [`agent-integration`](../reference/config.md#agent-integration). Absent
-means the defaults: every agent on except Cursor. So a fresh install
-connects Claude Code, OpenCode, Codex and Grok without asking, because
-none of them needs a file changed.
+means the defaults: every agent on. So a fresh install connects Claude
+Code, OpenCode, Codex and Grok without asking, because none of them
+needs a file changed. There is no card at startup.
 
-**The startup card appears only when it has something to ask**: Cursor
-is installed and nobody has answered yet. It carries one row, Cursor,
-unchecked, and names the installed agents that are already connected.
-"Continue" records your answer (the defaults, plus Cursor if you checked
-it), and the card never comes back. "Decide later" writes nothing, so
-the card returns at the next launch. Without Cursor installed there is no
-card at all; install Cursor later and the card appears at the next launch.
-
-**Preferences.** **Agent Integration…** in the command palette (and, on
-Mac, the View menu; the keybind action is `agent_hooks`, unbound by
-default) opens the same card with a switch for every agent and a status
-line for each:
+**Agent Integration…** in the command palette (and, on Mac, the View
+menu; the keybind action is `agent_hooks`, unbound by default) opens a
+card with a switch for every agent and a status line for each:
 
 - `Connected · nothing written`: Claude Code or OpenCode, through the
   tab environment.
@@ -265,15 +253,12 @@ line for each:
 - `Off`: switched off.
 - `Skipped: blocked by your organization's Claude policy`: see [Claude's
   plugin policy](#claudes-plugin-policy).
-- `wired v3` (or `found, not wired`, `wired v2, out of date`, …): Cursor's
-  file entry.
 - Any of these followed by what the retire left behind, or an old entry
   that came back.
 
 "Apply" writes `agent-integration`. Switching Claude Code or OpenCode off
 reaches the next tab you open; tabs already running keep their
-environment. Switching Cursor on writes its entry into
-`~/.cursor/hooks.json`; switching it off takes the entry out.
+environment. No switch writes an agent's file.
 
 The switches for Codex and Grok are recorded but have no effect yet:
 both report over OSC 7501 on their own, and Roost does not yet ignore an
@@ -291,10 +276,6 @@ Each is shown once, never as a dialog:
   off.
 - While Claude's plugin policy blocks Roost's plugin: that Claude Code
   isn't connected. It is said again only if the policy lifts and returns.
-- When Roost wires Cursor's file: that it did, and where to change it.
-- If Cursor's file cannot be wired (it doesn't parse, for example): a
-  line that comes back on every launch until the file is fixed or Cursor
-  is switched off.
 
 `roostctl agent status` and `roostctl doctor`'s `Agents` section say the
 same things durably.
@@ -329,9 +310,9 @@ settings: `~/.claude/settings.json`, `~/.codex/hooks.json` and
 `config.toml`, `$GROK_HOME/hooks/roost.json`, and
 `~/.config/opencode/plugins/roost-agent-state.js`. With the agents
 connected another way, those entries would report every event twice.
-So the first launch of this release **retires** them, once per machine,
-for every agent Roost no longer connects by file. Cursor's entries stay
-while Cursor is on, and while its question is unanswered.
+So the first launch of this release **retires** them, once per machine.
+Cursor's entries in `~/.cursor/hooks.json` are retired too, whatever
+its switch said ([Cursor is Grok Build now](#cursor-is-grok-build-now)).
 
 **Only what Roost can prove it wrote is removed:**
 
@@ -369,28 +350,44 @@ on another machine), `agent status` and the card report it as
 
 **The keys.** An earlier answer carries over: `agent-hooks = off`
 becomes `agent-integration = off`, and a list becomes the same choice in
-`agent-integration`. `agent-hooks` is then narrowed to the agents Roost
-still connects by file (`cursor`, or `off`). An older Roost on the same
-machine reads only that key, so it does not put Claude's entries back.
+`agent-integration`. `agent-hooks` is then set to `off`. An older Roost
+on the same machine reads only that key, so it does not put Claude's
+entries back.
 
 **A local `roost-session`.** When your local tabs run on a
 `roost-session`, the UI leaves the retire to that session's own start,
 because an older session's tabs still need the file entries. Restart the
 session (the UI offers this after an upgrade) and it retires them.
 
+### Cursor is Grok Build now
+
+Updating `cursor-agent` (`cursor-agent update`) installs Grok Build 2.x:
+`cursor-agent`, `agent` and `grok` become one program, which reports
+over OSC 7501 as Grok. It runs the entries in `~/.cursor/hooks.json`
+only behind a feature flag that is off by default, and while any hooks
+file is there it asks you to trust every folder you start it in. So
+Roost no longer connects Cursor: there is no switch for it, and the
+retire removes the entries an earlier release wrote, with a backup.
+
+If you still run the legacy Cursor CLI (`cursor-agent update --channel
+cursor`), `roostctl agent install cursor` writes its entries again, and
+`roostctl agent uninstall cursor` takes them out. `agent status` and
+doctor then report them as having come back after the retire.
+
 ## How to turn an agent off
 
 ```conf
 agent-integration = -opencode          # every default but OpenCode
-agent-integration = cursor             # the defaults, plus Cursor
+agent-integration = off, claude        # only Claude Code
 agent-integration = off                # nothing
 ```
 
 The value records **departures from the defaults**, so an agent a later
 release adds takes its own default rather than being switched off by a
 list written before it existed. `-name` turns an agent off, a bare name
-turns it on, and `off` turns everything off (`off, cursor` is only
-Cursor). See [`config.md`](../reference/config.md#agent-integration).
+turns it on, and `off` turns everything off (`off, claude` is only
+Claude Code). A `cursor` left in the value changes nothing. See
+[`config.md`](../reference/config.md#agent-integration).
 
 The card's Apply and `roostctl agent set` write a full list, which reads
 the same way. `agent-hooks`, the older key, is only read once, to carry
@@ -404,28 +401,27 @@ running keeps the plugin it loaded.
 
 ```bash
 roostctl agent status [--json]              # per agent: delivery, switch, policy, leftovers
-roostctl agent set claude,codex,cursor      # via the running UI: the switches here, raise every connected host
+roostctl agent set claude,codex             # via the running UI: write the switches here
 roostctl agent set off --local              # write the switches here directly, with nothing running
-roostctl agent ensure [--json] [--startup]  # run the retire if due, then reconcile Cursor's file
+roostctl agent ensure [--json]              # run the retire if it is due
 roostctl agent install <agent>|--all        # explicit: write an agent's file entries anyway
-roostctl agent uninstall <agent>|--all      # remove any entry whose command is Roost's; Cursor also switches off
+roostctl agent uninstall <agent>|--all      # remove any entry whose command is Roost's
 ```
 
 `agent status --json` reports, per agent, `on`, `delivery` (`env`,
-`7501`, `file`, or `none` when switched off or blocked by Claude's
-policy), `policy` for Claude, `retired` (version, time, backups,
-leftovers with their reasons) and `came_back`. Every verb but bare `set`
-works with nothing running. See
+`7501`, `retired` for Cursor, or `none` when switched off or blocked by
+Claude's policy), `policy` for Claude, `retired` (version, time,
+backups, leftovers with their reasons) and `came_back`. Every verb but
+bare `set` works with nothing running. See
 [`cli.md`](../reference/cli.md#agent-subcommands).
 
-`agent install` still writes any agent's file entries when you ask for
-it by name, for an agent outside Roost tabs, say. Inside a Roost tab
-Claude Code then gets its hooks twice, from the file and from the
-plugin. `agent uninstall` removes any handler whose command is Roost's,
-the looser rule an explicit request may use. `agent uninstall cursor`
-also switches Cursor off in `agent-integration`, so the next start does
-not wire it again; the other agents keep their switches, since they are
-connected without a file.
+`agent install` still writes an agent's file entries when you ask for
+it by name, for an agent outside Roost tabs or the legacy Cursor CLI.
+Inside a Roost tab Claude Code then gets its hooks twice, from the file
+and from the plugin. `--all` means the agents Roost connects, not
+Cursor. `agent uninstall` removes any handler whose command is Roost's,
+the looser rule an explicit request may use; it leaves the switches
+alone. `--all` includes Cursor.
 
 `roostctl claude install` remains a bare alias of `agent install claude`.
 
@@ -635,12 +631,11 @@ none itself.
 ## Agents known by name
 
 An agent that neither claims its tab with a hook nor reports over OSC
-7501 still gets an Agents row: cursor-agent without the
-[opt-in](#the-agent-integration-card), or Codex before it reports
-anything, on its sign-in screen. Roost names it from its process, once
+7501 still gets an Agents row: the legacy cursor-agent, or Codex before
+it reports anything, on its sign-in screen. Roost names it from its process, once
 it looks at the tab — when you switch to the tab or away from it, when
 a session tab gains or loses a viewer, or when the shell marks a command
-starting. So start cursor-agent at a zsh or bash (4.4 or later) prompt
+starting. So start an agent at a zsh or bash (4.4 or later) prompt
 with Roost's integration, and its row appears within about a second;
 anywhere else, it appears once you switch to another tab. The shell marks the command before it starts it, so the
 first look can be too early (on macOS it nearly always is); when it
@@ -806,58 +801,12 @@ need nothing written there either, and Codex and Grok report over OSC
 at its own start, so a host comes clean of an older release's entries
 even before an upgraded client connects; the backups are on the host.
 
-What a connecting client still sends is the file half: its own
-`agent-hooks` key, which now names only the agents Roost connects by
-file (Cursor). The rest of this section is about that key.
-
-**Every machine, including a host, has exactly one `agent-hooks`
-setting: the key in its own `config.conf`.** There is no separate host
-stance. What plan 064 changed is what a *connecting client* may do to
-that key — and the answer, stated plainly because it's the contentious
-part, is: **raise it, never lower it.** A raise naming an agent Roost no
-longer connects by file is recorded and reported back as skipped (`no
-file needed`); nothing is written for it.
-
-Right after connecting, a client whose own `agent-hooks` names at least
-one agent sends that list to the host as the `session.set_agent_hooks`
-op ([`ipc.md`](../reference/ipc.md#sessionset_agent_hooks)). The host
-**unions** the list into whatever its own key already says, then wires
-whatever the union now allows:
-
-- **A client whose own key is `off`, or still unanswered, sends nothing
-  at all.** It has no allow-list to widen a host with, so it doesn't try
-  — and it also cannot narrow or unwire the host, on this connect or
-  ever, through this op.
-- **A host whose key is explicitly `off`, or unanswered, is raised
-  anyway.** This is the one genuinely surprising part: a host has no
-  screen to put a consent dialog on, so the client in front of the user
-  — reaching the host over the same-UID socket boundary every other
-  op already trusts — is the only authority there is. Connecting with
-  `agent-hooks = claude` to a host whose key says `off` wires Claude
-  there, full stop.
-- **Lowering a host only ever happens on that machine.** `roostctl
-  agent ensure`/`uninstall` run there (over SSH, say), or its own
-  consent dialog if one is ever opened on it, is what takes the key —
-  and the files — back down. Once lowered, it holds until a more
-  permissive client connects and raises it again.
-- **Two clients raising different lists both win, additively.** Neither
-  narrows what the other asked for — the union just grows. The host's
-  state record stores which client (`by`) raised which agent and when,
-  so `roostctl agent status` run on the host names who asked for what.
-  This reverses plan 046's original rule, where a disagreeing
-  `agent-hooks` was last-writer-wins and an `off` client actively
-  unwired the host on every connect — that behavior is gone.
-- **Agents already running when you first connect pick up the hooks on
-  their next launch**, not retroactively — a `claude` process started
-  before the host was raised is still reading whatever hooks were on
-  disk when it started.
-
-No new remote command surface is added by this: any same-UID client
-that can reach a host's socket can already run arbitrary commands there
-via `tab.open` — that op has always been lease-free, and as of plan 057
-(R15) `tab.write` is too, so wiring a hook command is not a new
-capability — it's the same one, applied to a dotfile instead of a
-shell.
+A connecting client sends nothing about agents: each machine keeps its
+own switches, and nothing on a host needs a file written. An older
+client still sends `session.set_agent_hooks` after it connects; a
+current session answers it without writing anything
+([`ipc.md`](../reference/ipc.md#sessionset_agent_hooks)). To change a
+host's switches, run `roostctl agent set --local` there, over SSH say.
 
 ## Security
 
@@ -990,7 +939,8 @@ then the old one is stale. Dial it before believing it.
 
 ## Per-agent caveats
 
-- **cursor has no blocked state.** `beforeShellExecution` fires roughly
+- **The legacy cursor-agent has no blocked state** (only with its entries
+  installed by hand, see [Cursor is Grok Build now](#cursor-is-grok-build-now)). `beforeShellExecution` fires roughly
   0.1 s before `afterShellExecution` when a command is auto-approved, so
   there is no reliable way to distinguish "waiting on your approval"
   from "running" — an accepted gap, not a bug to file. Every cursor
@@ -1043,7 +993,8 @@ then the old one is stale. Dial it before believing it.
   omitted when unnamed and puts it in the default set, so no config is
   needed there. Claude, grok and cursor already put the session name in
   the title.
-- **cursor (and optionally grok) also execute Claude's hook format.** cursor always
+- **The legacy cursor-agent (and optionally grok) also execute Claude's
+  hook format.** The legacy cursor-agent always
   loads `~/.claude/settings.json` (`claudeUserHooks`), and grok can be
   configured to; with Roost's Claude entries installed, both would
   otherwise run `agent-hook claude` on their own events and report
@@ -1067,10 +1018,12 @@ what you'd otherwise have to guess at, per agent:
   skipped by its organization's plugin policy (with where the policy
   was found). It also names an old Roost entry still in the agent's
   file — a retire leftover, or one that came back — as the cause of
-  doubled events, and the backup the retire made. For Cursor: switched
-  off (its default), or is Roost's entry present, and at which
-  integration version. A switched-off Codex or Grok still reports over
-  OSC 7501, and doctor says so.
+  doubled events, and the backup the retire made. A switched-off Codex or
+  Grok still reports over OSC 7501, and doctor says so.
+- `agent.cursor.wired` — Cursor is retired: `ok` once its entries are
+  gone, a warning while Roost's entries are still in
+  `~/.cursor/hooks.json`, where Grok Build runs none of them and asks for
+  folder trust because of them.
 - `agent.<name>.owning` — does that source currently own a tab on this
   UI (not a durable "ever observed" record — just right now).
 - `agent.codex.trust` — when a Roost hook is in Codex's config (see

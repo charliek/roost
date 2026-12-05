@@ -1366,8 +1366,11 @@ Until a plan lands, a tab is one terminal. This amends the
 
 ### DL-36: Roost connects agents without writing their configs (2026-11-08)
 
-Status (2026-11-14): **Current.** Built in #719 (merged 2026-11-11); gx
-support was removed in the cleanup after it. Not yet released.
+Status (2026-12-05): **Amended by [DL-38](#dl-38-cursor-is-retired-roost-writes-no-agent-config-on-its-own-2026-12-05).**
+Built in #719 (merged 2026-11-11) and shipped in v0.2.0; gx support was
+removed in the cleanup after it. Its Cursor bullet no longer holds:
+Cursor is retired, so Roost writes no agent's config on its own, and the
+`agent-hooks` shadow is always `off`.
 
 Decided by Charlie on 2026-11-08 (`discovery/agent-integration.md`, key
 questions 1 to 9 and 15). It replaces plan 064's consent model, which
@@ -1452,6 +1455,42 @@ work is only seen at the coordinator's next timeout); a worker registry
 or an `opened_by` field on tabs; filters and a first-match flag on
 `events` (#505) as the wake-up, since `wait` already has the snapshot
 and the fence that make a wake-up safe to rely on.
+
+### DL-38: Cursor is retired; Roost writes no agent config on its own (2026-12-05)
+
+Status (2026-12-05): **Current.** Not yet released.
+
+Decided by Charlie on 2026-12-05, after a re-capture of every agent
+(`discovery/agent-program-status.md`, "Re-capture, 2026-12-05"). It
+amends DL-36, whose one exception was Cursor's hooks file.
+
+- **Cursor's CLI is Grok Build now.** Updating `cursor-agent` installs
+  Grok Build 2.x: `cursor-agent`, `agent` and `grok` are one binary,
+  which reports over OSC 7501 as `grok` and runs Cursor's
+  `~/.cursor/hooks.json` entries only behind a feature flag that is off
+  by default. Roost hears it as Grok and needs nothing for it.
+- **Cursor is retired, not removed.** It is no longer in the Agent
+  Integration card, the `agent-integration` key or `agent set`. The
+  retire takes Roost's entries out of `~/.cursor/hooks.json` at the same
+  version 4 as the others, with a backup, whatever the switches said:
+  while any hook file is there, Grok Build asks for folder trust in
+  every folder. `roostctl agent install cursor` stays, explicit, for
+  someone still on the legacy Cursor CLI, and its adapter stays to read
+  those entries.
+- **Nothing is wired automatically.** The startup ensure, the first-run
+  card, the wiring toast and the client's raise of a host's key are gone,
+  since no connected agent needs a file. `agent-hooks` is always written
+  `off`, a shadow that keeps an older Roost from wiring again.
+  `session.set_agent_hooks` writes nothing and answers each known agent
+  skipped, so an older client still gets a reply.
+- **Antigravity is named.** `agy` 1.5 reports over OSC 7501 as
+  `antigravity`, which needs nothing from Roost; its process name is
+  now known, so a tab running it is named before its first record.
+
+**Rejected:** mapping the `cursor-agent` process name to Grok (it is
+also the legacy CLI's package name, and Grok Build names itself over
+7501 anyway); keeping Cursor as an opt-in for the legacy CLI's users
+in the card (the explicit `agent install cursor` covers them).
 
 ## Direction {: #direction-under-evaluation }
 
