@@ -3580,8 +3580,8 @@ fn retired_detail(row: &AgentInstallStatus) -> (Status, String) {
             Status::Warn,
             format!(
                 "{delivery}; Roost could not read its hooks file ({}), so it cannot say \
-                 whether Roost's old entries are still there — repair the file, then run \
-                 `roostctl agent ensure`",
+                 whether Roost's old entries are still there — repair the file, then check \
+                 `roostctl agent status`",
                 redact(&reason.to_string())
             ),
         );

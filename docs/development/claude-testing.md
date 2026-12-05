@@ -179,7 +179,8 @@ UI edit rather than infer it from log lines.
 Inside a Roost tab Claude Code needs nothing written: Roost hands it
 the `roost` plugin through the tab environment. To test the file path
 anyway (an entry reports only from inside a Roost tab, which exports
-the variables it needs, and there it doubles the plugin's events):
+the variables it needs, and there, with Claude Code switched on, it
+doubles the plugin's events):
 
 ```bash
 roostctl agent install claude

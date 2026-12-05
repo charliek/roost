@@ -419,9 +419,9 @@ bare `set` works with nothing running. See
 `agent install` still writes an agent's file entries when you ask for
 it by name: for the legacy Cursor CLI, or to test the file path. An
 entry reports only from inside a Roost tab, which exports
-`$ROOST_AGENT_HOOK`, `ROOST_SOCKET` and `ROOST_TAB_ID`; there, for any
-agent but the legacy Cursor CLI, it doubles what Roost already hears. `--all` means the agents Roost connects, not
-Cursor. `agent uninstall` removes any handler whose command is Roost's,
+`$ROOST_AGENT_HOOK`, `ROOST_SOCKET` and `ROOST_TAB_ID`; there, for an
+agent switched on, it doubles what Roost already hears. `--all` means
+the agents Roost connects, not Cursor. `agent uninstall` removes any handler whose command is Roost's,
 the looser rule an explicit request may use; it leaves the switches
 alone. `--all` includes Cursor.
 

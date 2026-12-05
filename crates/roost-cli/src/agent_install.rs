@@ -67,7 +67,7 @@ pub enum AgentCmd {
     /// Write one agent's hook entries into its own config file anyway:
     /// for the legacy Cursor CLI (`cursor-agent update --channel
     /// cursor`), which only a hooks file reaches. An entry reports only
-    /// from inside a Roost tab, where for any other agent it doubles
+    /// from inside a Roost tab, where for an agent switched on it doubles
     /// what Roost already hears.
     Install {
         /// `claude`, `codex`, `grok`, `opencode`, or `cursor`.

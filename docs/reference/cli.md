@@ -1061,8 +1061,8 @@ switches.
 `install` writes the named agents' file entries whatever the switches
 say — for the legacy Cursor CLI, or to test the file path. An entry
 reports only from inside a Roost tab (it needs `$ROOST_AGENT_HOOK`,
-`ROOST_SOCKET` and `ROOST_TAB_ID`), where for any other agent it doubles
-what Roost already hears. Its `--all`
+`ROOST_SOCKET` and `ROOST_TAB_ID`), where for an agent switched on it
+doubles what Roost already hears. Its `--all`
 means the agents Roost connects, not Cursor. `uninstall` removes any
 handler whose command is Roost's, the looser rule an explicit request
 may use; its `--all` includes Cursor. Neither changes the switches.
