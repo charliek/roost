@@ -9,6 +9,87 @@ builds the DMG + `.deb`s and publishes to the apt repo. Bump
 `[workspace.package].version` in `Cargo.toml` to match before tagging (the
 release workflow asserts they agree).
 
+## v0.2.0 — 2026-12-05
+
+_Running agents across tabs. One agent can now coordinate several others
+in Roost tabs through `roostctl`: a multi-tab `wait`, a `tab prompt` that
+pastes multi-line prompts and notices a closed tab, `open --shell`, and an
+installable skill with a procedure that was run as written. Roost also
+stops writing into your agents' own config files, follows the process
+behind an agent, and puts `roostctl` on `PATH` in every tab._
+
+### Changed
+
+- **Breaking: bare `roostctl skill` prints help** (exit 0) instead of
+  printing the skill. Use `roostctl skill show` to print it, and
+  `roostctl skill install` to install it (below). Scripts that ran
+  `roostctl skill > SKILL.md` need `skill show`.
+- **Roost no longer writes your agents' config files.** Claude Code
+  (2.1.280 or newer) loads a Roost-owned plugin folder named through
+  `CLAUDE_CODE_PLUGIN_DIRS`, OpenCode gets its plugin through
+  `OPENCODE_CONFIG_CONTENT`, and Codex and Grok report over OSC 7501 with
+  nothing installed. On first start this release removes the hook entries
+  earlier releases wrote, once per agent. Cursor keeps its file hooks, now
+  as an explicit opt-in. A new `agent-integration` config key switches
+  each agent off (DL-36).
+- **An agent's status follows its process.** A killed or crashed agent's
+  row ends once its process is gone, Ctrl-Z shows `Suspended`, an agent
+  that ends mid-turn with a non-zero status shows a one-time banner, and
+  an agent known only by its process (cursor-agent without hooks) gets a
+  `Running` row.
+- **`tab prompt` takes at most 32 KiB**, from `<text>` or `--file`.
+- **Background update checks on macOS.** `Roost.app` checks for updates
+  daily and still asks before installing.
+- **An unknown config key logs a warning** with its line number, and a
+  "did you mean" for a near miss. Ghostty's keys stay silent.
+
+### Added
+
+- **Coordinating agents in tabs** (DL-37). `roostctl wait --tab 11,12,13`
+  returns at the first tab that qualifies and names it. `tab prompt`
+  writes a prompt, presses Enter and waits for the turn. It refuses a tab
+  waiting on a person (exit 1 `blocked`, `--force` overrides) and reads
+  `--file`. A prompt with a line break goes in as one bracketed paste
+  when the program has bracketed paste on, which `tab dump --json` now
+  shows as `bracketed_paste`. A tab that goes away mid-prompt ends the
+  verb at once with exit 1 `closed`. The skill's
+  `references/orchestrating-agents.md` and the
+  [coordinating agents guide](docs/guides/coordinating-agents.md) give
+  the procedure.
+- **`roostctl skill install`** writes the skill to
+  `~/.agents/skills/roost/` and links Claude Code's skills directory to
+  it (`--project`, `--no-claude`). It never replaces files it did not
+  write.
+- **`open --shell` / `tab open --shell`** runs a command through your
+  interactive `$SHELL`, so `claude` or `agy` is found on the `PATH` a
+  normal tab has. `--hold` now survives Ctrl-C.
+- **`roostctl` on `PATH` in every tab**, through `ROOST_ROOSTCTL` and a
+  shell-integration `path` feature (on by default) that puts Roost's
+  `bin` and Claude plugin folder back after your startup files. An
+  **Install 'roostctl' Command** action, also `roostctl cli install`,
+  links it for terminals outside Roost. Doctor gains `cli.on_path`.
+- **Roost mobile** (still built from source): a Display sheet (text
+  sizes, light and dark chrome, light terminal themes), copying text and
+  links from the terminal, OSC 52 clipboard writes, the Roost owl app
+  icon, and network access in release builds.
+
+### Fixed
+
+- A local session tab pastes dropped files and clipboard images as local
+  paths instead of uploading copies, and a crashed local `roost-session`
+  is started again instead of being redialed for ever.
+- A `claude -p` run inside a Claude turn no longer takes the tab from the
+  outer session.
+- `roostctl agent uninstall cursor` switches Cursor off, so the next
+  start does not wire it again.
+- macOS tabs get a UTF-8 `LANG` when none is set.
+- A closed pipe no longer panics `roostctl` (`tab list --json | head -c 1`),
+  and `roost --version` and `--help` print and exit.
+
+### Removed
+
+- gx (a grok fork) support. Grok reports over OSC 7501.
+
 ## v0.1.0 — 2026-11-07
 
 _One desktop app. `Roost.app` on macOS is now the Rust + iced build, the
