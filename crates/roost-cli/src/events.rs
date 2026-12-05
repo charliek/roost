@@ -459,6 +459,9 @@ pub(crate) mod fake {
         pub session_id: String,
         /// Every tab's viewport.
         pub dump: String,
+        /// `tab.dump`'s `bracketed_paste`, or `None` to leave the field
+        /// out, as a server that predates it does.
+        pub bracketed_paste: Option<bool>,
         /// How many revisions `tab.list` reports behind the workspace's.
         pub snapshot_behind: u64,
         /// Set by a [`Phase::Before`] hook: the request it ran for is not
@@ -521,6 +524,16 @@ pub(crate) mod fake {
             ]));
         }
 
+        /// Close the tab: it leaves `tab.list`, a `tab.write` to it is
+        /// refused `not-found`, and its `tab.closed` is committed.
+        pub fn close(&mut self, tab: i64) {
+            self.tabs.remove(&tab);
+            self.commit(&json!([{
+                "event": "tab.closed",
+                "data": { "tab_id": tab.to_string() },
+            }]));
+        }
+
         pub fn retitle(&mut self, tab: i64) {
             self.commit(&json!([{
                 "event": "tab.title_changed",
@@ -569,11 +582,11 @@ pub(crate) mod fake {
                 hook(self, op, Phase::Before);
             }
             let answered = match self.instead.take() {
-                None => Ok((self.answer(op), Duration::ZERO)),
+                None => Ok((self.answer(op, params), Duration::ZERO)),
                 Some(Instead::Refuse(code, message)) => {
                     Ok(((Err((code.into(), message.into())), None), Duration::ZERO))
                 }
-                Some(Instead::Late(after)) => Ok((self.answer(op), after)),
+                Some(Instead::Late(after)) => Ok((self.answer(op, params), after)),
                 Some(unanswered) => Err(unanswered),
             };
             if let Some(hook) = hook.as_mut() {
@@ -583,7 +596,7 @@ pub(crate) mod fake {
             answered
         }
 
-        fn answer(&mut self, op: &str) -> Answer {
+        fn answer(&mut self, op: &str, params: &Value) -> Answer {
             let reply = match op {
                 "identify" => Ok(self.identify.clone()),
                 "session.identify" => Ok(json!({
@@ -627,8 +640,21 @@ pub(crate) mod fake {
                     }],
                     "revision": self.revision - self.snapshot_behind,
                 })),
-                "tab.dump" => Ok(json!({ "cols": 80, "rows": 1, "rows_text": [self.dump] })),
-                "tab.write" => Ok(json!({})),
+                "tab.dump" => {
+                    let mut dump = json!({ "cols": 80, "rows": 1, "rows_text": [self.dump] });
+                    if let Some(bracketed) = self.bracketed_paste {
+                        dump["bracketed_paste"] = json!(bracketed);
+                    }
+                    Ok(dump)
+                }
+                "tab.write" => {
+                    let tab = params["tab_id"].as_str().unwrap_or_default();
+                    if tab.parse().is_ok_and(|tab| self.tabs.contains_key(&tab)) {
+                        Ok(json!({}))
+                    } else {
+                        Err(("not-found".into(), format!("no tab {tab}")))
+                    }
+                }
                 other => Err(("unknown-op".into(), format!("not faked: {other}"))),
             };
             (reply, None)
@@ -703,6 +729,7 @@ pub(crate) mod fake {
                 ack_id: id.to_string(),
                 session_id: id.to_string(),
                 dump: String::new(),
+                bracketed_paste: Some(false),
                 snapshot_behind: 0,
                 instead: None,
                 log: Vec::new(),

@@ -39,6 +39,10 @@ pub enum CliError {
     /// trust or question block — or at a password prompt, and wrote
     /// nothing. CLI-local, like [`Self::Stalled`].
     Blocked(String),
+    /// `tab prompt`'s tab went away after at least the prompt's text was
+    /// written. CLI-local, like [`Self::Stalled`]; a server's `not-found`
+    /// keeps meaning that nothing was written.
+    Closed(String),
     /// Something on this machine, outside the wire: a file that could not
     /// be written, a binary that could not be found, an unset `$HOME`.
     Failed(String),
@@ -57,6 +61,7 @@ impl CliError {
             | Self::Unsupported(_)
             | Self::ChecksFailed(_)
             | Self::Blocked(_)
+            | Self::Closed(_)
             | Self::Failed(_) => 1,
         }
     }
@@ -74,6 +79,7 @@ impl CliError {
             Self::Timeout(_) => "timeout",
             Self::Stalled(_) => "stalled",
             Self::Blocked(_) => "blocked",
+            Self::Closed(_) => "closed",
             Self::Failed(_) => "failed",
         }
     }
@@ -91,6 +97,7 @@ impl CliError {
             | Self::Timeout(message)
             | Self::Stalled(message)
             | Self::Blocked(message)
+            | Self::Closed(message)
             | Self::Failed(message) => message,
         }
     }
@@ -306,6 +313,17 @@ mod tests {
             &CliError::Blocked("tab 9 is waiting on: permission: Trust this folder?".into()),
             1,
             "blocked",
+        );
+    }
+
+    #[test]
+    fn closed_exits_1_under_its_own_code() {
+        assert_row(
+            &CliError::Closed(
+                "tab 9 closed before the turn settled; the prompt was written".into(),
+            ),
+            1,
+            "closed",
         );
     }
 

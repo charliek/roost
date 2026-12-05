@@ -1,6 +1,7 @@
-"""One agent coordinating others through `roostctl` (plan 092 D2, D4): `wait`
-over several tabs, and `tab prompt`'s refusal of a tab waiting on a person
-and its `--file`.
+"""One agent coordinating others through `roostctl` (plan 092 D2, D4; plan 093
+D2, D4): `wait` over several tabs, and `tab prompt`'s refusal of a tab
+waiting on a person, its `--file`, its paste of a multi-line prompt, and its
+`closed` for a tab that goes away.
 
 Every case drives the built `roostctl` as a coordinator would, against one
 of the two terminals that can own a tab, as one lane of the `lane` fixture
@@ -18,7 +19,9 @@ feeding them OSC 7501 program-status records with `tab.feed_pty_bytes`
 in-process UI's tap sits on the UI's own input queue, which `tab.write`
 bypasses (it goes straight to the PTY supervisor), so there the prompt goes
 to a child that puts its terminal in raw mode and prints every byte it has
-read so far, read back through `tab.dump`. Condition waits only.
+read so far, read back through `tab.dump`. Because that child prints after
+each read, the iced lane is where an Enter arriving in a later read than
+the prompt is shown; a session's tap joins the writes. Condition waits only.
 """
 
 from __future__ import annotations
@@ -351,6 +354,8 @@ def test_dump_reports_the_tabs_bracketed_paste_mode(lane):
 
 
 def test_prompt_file_delivers_a_multi_line_prompt(lane):
+    """With bracketed paste off, as no child here turns it on, the prompt
+    goes in raw."""
     tab = lane.input_tab()
     lane.client.tab_capture_pty_input(tab, drain=True)
     want = b"first line\nsecond line\n\nfourth line\r"
@@ -371,3 +376,40 @@ def test_prompt_file_delivers_a_multi_line_prompt(lane):
     )
     assert piped.returncode == 4, (piped.stdout, piped.stderr)
     lane.received(tab, want)
+
+
+def test_prompt_pastes_a_multi_line_prompt_when_the_program_asks_for_it(lane):
+    tab = lane.input_tab()
+    lane.fed(tab, b"\x1b[?2004h")
+    assert lane.client.dump(tab)["bracketed_paste"] is True
+    lane.client.tab_capture_pty_input(tab, drain=True)
+    reply = run(
+        lane, "--json", "tab", "prompt", "--tab", str(tab), "--activity-timeout", "1",
+        "--timeout", str(scaled_timeout(30.0)), "first line\r\nsecond line",
+    )
+    assert reply.returncode == 4, (reply.stdout, reply.stderr)
+    assert error_code(reply.stderr) == "stalled", reply.stderr
+    paste = b"\x1b[200~first line\nsecond line\x1b[201~"
+    if lane.name == "iced":
+        # A line for the paste alone: a read ended at the paste's end, and
+        # the Enter came in a later one.
+        lane.client.wait_text(tab, f"@@in:{paste.hex()}@@", timeout=10.0)
+    lane.received(tab, paste + b"\r")
+
+
+def test_prompt_ends_closed_when_its_tab_goes_away(lane):
+    tab = lane.input_tab()
+    lane.client.tab_capture_pty_input(tab, drain=True)
+    prompt = [
+        "--json", "tab", "prompt", "--tab", str(tab), "--activity-timeout", "60",
+        "--timeout", "60", "hello",
+    ]
+    with started(lane, *prompt) as proc:
+        lane.received(tab, b"hello\r")
+        lane.client.close_tab(tab)
+        closed = time.monotonic()
+        exit_code, out, err = finished(proc)
+    assert time.monotonic() - closed < scaled_timeout(5.0)
+    assert exit_code == 1, (out, err)
+    assert error_code(err) == "closed", err
+    assert f"tab {tab} closed before it reached running" in err, err

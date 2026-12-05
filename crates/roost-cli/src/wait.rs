@@ -691,6 +691,12 @@ impl Following {
         self.observed.first().and_then(|tab| tab.seen.state)
     }
 
+    /// Whether the first watched tab exists, as this stream and its
+    /// snapshot last showed it.
+    pub(crate) fn exists(&self) -> bool {
+        self.observed.first().is_some_and(|tab| tab.seen.exists)
+    }
+
     /// The first tab, in the wait's order, that satisfies `want`.
     fn winner(&self, want: &Want) -> Option<&Observed> {
         self.observed.iter().find(|tab| want.holds(&tab.seen))

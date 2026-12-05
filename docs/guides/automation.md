@@ -320,6 +320,7 @@ stable part to branch on:
 | 1 | `checks-failed` | `doctor` found a failing check |
 | 1 | `failed` | Something on this machine outside the wire: a file, a binary, an unset `$HOME` |
 | 1 | `blocked` | `tab prompt` wrote nothing: the tab is waiting on a person (a dialog, or a password prompt). `--force` writes anyway |
+| 1 | `closed` | `tab prompt`'s tab went away after at least the prompt's text was written — CLI-local, no server answers this code. A `not-found` from `tab prompt` means nothing was written |
 | 3 | `not-running` | `session status` found no session running |
 | 4 | `timeout` | `wait`'s or `tab prompt`'s condition did not hold before `--timeout` |
 | 4 | `stalled` | `tab prompt` wrote the prompt and the tab never reached `running` within `--activity-timeout` — CLI-local, no server answers this code |

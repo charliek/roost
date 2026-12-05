@@ -128,6 +128,7 @@ roostctl tab prompt --tab N --until running --timeout 30 'Yes, use the staging d
 
 - Exit 0: the tab is `running`. Either your prompt started a turn, or a turn was already under way and your prompt is queued behind it.
 - Exit 1 `blocked`: the tab is waiting on a person (a dialog, or a password prompt) and nothing was written, because your text and its Enter would have answered the dialog. Read the tab and deal with the dialog first. `--force` writes anyway; use it only when `tab dump` shows there is no dialog.
+- Exit 1 `closed`: the worker's tab went away after your prompt was written, so the worker is gone. Read its report file: it is the record of what the worker did. Take the tab out of your list and tell the user.
 - Exit 4 `stalled`: the text **was** written, but no turn started in time. Read the tab before doing anything else, and do not prompt again blind. If `tab dump` shows your text still sitting in the agent's input box, it only lacks its Enter: `roostctl tab send --tab N --bytes '\r'`.
 
 ## 5. Check in when the wait times out
