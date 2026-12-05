@@ -128,9 +128,10 @@ roostctl tab prompt --tab N --timeout 600 'Summarize the failing tests in one pa
 roostctl tab prompt --tab N --until running --timeout 30 --file "$PWD/answer.md"
 ```
 
-`--timeout` is required unless you pass `--no-timeout`: a turn's length is not something this verb can guess. `--until running` returns as soon as the turn starts instead of when it ends. `--file` reads the prompt from a file (`-` is stdin), which is the way to send an agent anything longer than a line. `tab prompt` is for an agent's input box: a shell would run a multi-line prompt line by line.
+`--timeout` is required unless you pass `--no-timeout`: a turn's length is not something this verb can guess. `--until running` returns as soon as the turn starts instead of when it ends. `--file` reads the prompt from a file (`-` is stdin), which is the way to send an agent anything longer than a line; a prompt is at most 32 KiB, so put a longer document in a file and name it in the prompt. A prompt with a line break goes in as one paste when the tab's program has bracketed paste on (`tab dump --json` shows `bracketed_paste`; Claude Code and Antigravity CLI turn it on). It goes in raw when the mode is off, or when the Roost serving the tab is older than that field: then it arrives as one message only where the program takes a line feed as a new line, and a program that takes it as Enter, or a shell, submits or runs it line by line. `tab prompt` is for an agent's input box.
 
 - Exit 1 `blocked`: the tab is waiting on a person (a permission or question dialog, or a password prompt), and nothing was written, because the text and its Enter would have answered the dialog. Read the tab with `tab dump` and deal with the dialog first. `--force` writes anyway; a tab can read as waiting with no dialog on screen, and `tab dump` shows which it is.
+- Exit 1 `closed`: the tab went away after the prompt was written (its agent exited, or someone closed it). Do not prompt it again; read what it left behind.
 - Exit 4 `stalled`: the text and the Enter **were** written, but the tab did not reach `running` within `--activity-timeout`. Read the tab before sending anything again. If your text is still sitting in the agent's input box, send Enter on its own to that tab: `roostctl tab send --tab N --bytes '\r'`.
 
 Two caveats. The gate is **temporal, not causal**: it only checks that the tab reached `running` after the prompt, not that this prompt is what caused it. And a tab whose agent reports nothing to Roost (no hooks installed, and not one of the agents that report directly) never reaches `running`, so the gate ends in `stalled` by design.
@@ -228,6 +229,7 @@ roostctl rpc identify '{}'
 | 1 | `checks-failed` | `roostctl doctor` found a failing check |
 | 1 | `failed` | Something local outside the socket failed: a file, a binary, `$HOME` |
 | 1 | `blocked` | `tab prompt` wrote nothing: the tab is waiting on a person. Read it with `tab dump`, or pass `--force` |
+| 1 | `closed` | `tab prompt`'s tab went away after the prompt was written. A `not-found` from `tab prompt` means nothing was written |
 | 3 | `not-running` | `roostctl session status` found no session running |
 | 4 | `timeout` | `wait`'s or `tab prompt`'s condition did not hold before `--timeout` |
 | 4 | `stalled` | `tab prompt` wrote the prompt, but the tab reached no `running` within `--activity-timeout` |

@@ -602,6 +602,32 @@ async fn memory_usage_reads_the_tabs_own_terminal() {
     sup.close(935);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dump_reports_bracketed_paste_from_the_tabs_terminal() {
+    let (sup, _workspace) = enabled_supervisor(false);
+    let _output = sup
+        .spawn(
+            936,
+            "/tmp",
+            &sh("exec sleep 30"),
+            80,
+            24,
+            &socket("bracketed"),
+            &TabOpener::None,
+        )
+        .expect("spawn");
+    let commands = sup.tab_commands(936).expect("server-vt tab task");
+
+    assert!(!quiesce(&commands).await.bracketed_paste);
+    feed(&commands, b"\x1b[?2004h").await;
+    assert!(quiesce(&commands).await.bracketed_paste);
+    feed(&commands, b"\x1b[?2004l").await;
+    assert!(!quiesce(&commands).await.bracketed_paste);
+
+    drop(commands);
+    sup.close(936);
+}
+
 /// D6's ring validity window, at all four boundaries. `last_assigned + 1`
 /// is a *hit* with an empty slice — the client missed nothing — which is
 /// the case a naive `from_seq <= last_assigned` check gets wrong.

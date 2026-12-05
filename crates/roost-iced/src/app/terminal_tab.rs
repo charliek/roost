@@ -1954,6 +1954,7 @@ impl TerminalTab {
                 .collect(),
             scrollback_rows: roost_vt::scrollback_rows(&self.terminal)?,
             scrollback_text: roost_vt::scrollback_text(&self.terminal, scrollback)?,
+            bracketed_paste: self.terminal.mode_get(2004),
         })
     }
 
@@ -2007,6 +2008,19 @@ mod tests {
     }
 
     const WORKING: &[u8] = b"\x1b]7501;state=working:app=pi\x1b\\";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dump_reports_bracketed_paste_from_the_tabs_terminal() {
+        let (feed_tx, _feed_rx) = engine_feed::channel();
+        let (mut tab, supervisor) = attach_test_terminal(42, feed_tx);
+
+        assert!(!tab.dump(0).unwrap().bracketed_paste);
+        tab.write_vt(b"\x1b[?2004h");
+        assert!(tab.dump(0).unwrap().bracketed_paste);
+        tab.write_vt(b"\x1b[?2004l");
+        assert!(!tab.dump(0).unwrap().bracketed_paste);
+        supervisor.close(42);
+    }
 
     /// Plan 082 D4.2/D4.3: an in-process tab's terminal is the tab's
     /// authoritative one, so its status sink hands each chunk's reports and

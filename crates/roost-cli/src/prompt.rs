@@ -15,8 +15,11 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use roost_ipc::agent::AgentLifecycle;
-use roost_ipc::messages::{ops, TabListResult, TabState, TabWriteParams};
-use roost_ipc::IpcClient;
+use roost_ipc::messages::{
+    ops, TabDumpParams, TabDumpResult, TabListResult, TabState, TabWriteParams, WireTabRef,
+};
+use roost_ipc::{codes, IpcClient};
+use roost_ui_model::bracketed_paste;
 
 use crate::error::CliError;
 use crate::events;
@@ -34,9 +37,13 @@ use crate::UiSocket;
 /// would leave the text unsubmitted in the box.
 const ENTER_PAUSE: Duration = Duration::from_millis(200);
 
-/// The most `--file` reads. A prompt is typed into a terminal, so a
-/// larger one is more likely a wrong path than a brief.
-const FILE_LIMIT: usize = 256 * 1024;
+/// The most a prompt may hold, in bytes, from `<text>` or `--file`. Under
+/// a session the tab task drops the oldest queued input once more than
+/// 64 KiB waits for the PTY, so a prompt still queued when its Enter
+/// arrives could be dropped for it; at this size the prompt, its paste
+/// markers and the Enter always fit. A longer document belongs in a file
+/// the prompt names.
+const PROMPT_LIMIT: usize = 32 * 1024;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -44,12 +51,14 @@ pub(crate) struct Args {
     /// either. A host tab (`h<host>.<id>`) is refused.
     #[arg(long)]
     pub tab: Option<String>,
-    /// The prompt to submit. Written as-is; Enter follows as a second
-    /// write. Exactly one of this and `--file`.
+    /// The prompt to submit: at most 32 KiB, CRLF read as LF. Typed as-is
+    /// when it is one line; with a line break, pasted when the tab's
+    /// program has bracketed paste on. Enter follows as a second write.
+    /// Exactly one of this and `--file`.
     #[arg(required_unless_present = "file", conflicts_with = "file")]
     pub text: Option<String>,
     /// Read the prompt from this file, or from stdin for `-` (to its
-    /// EOF): UTF-8, at most 256 KiB, CRLF read as LF and one trailing
+    /// EOF): UTF-8, at most 32 KiB, CRLF read as LF and one trailing
     /// newline dropped. Read before the `--timeout` clock starts.
     #[arg(long, value_name = "PATH")]
     pub file: Option<std::path::PathBuf>,
@@ -166,16 +175,20 @@ async fn submit(ui: &mut UiSocket<'_>, args: Args, tab_id: i64) -> Result<Done, 
     // slow `--file -` producer's.
     let deadline = budget(args.timeout, args.no_timeout)?;
     let gate_span = gate_span(args.activity_timeout)?;
+    // `gone` on both, so a tab that closes ends each follow at once rather
+    // than at its deadline; `exists()` then tells the close from the state.
     let settled_want = Want {
         states: until(&args.until)?,
+        gone: true,
         ..Want::default()
     };
     let running = Want {
         states: vec![TabState::Running],
+        gone: true,
         ..Want::default()
     };
     let text = match (args.text, &args.file) {
-        (Some(text), None) => text,
+        (Some(text), None) => from_argument(&text)?,
         (None, Some(path)) => from_file(path)?,
         _ => {
             return Err(CliError::Usage(
@@ -213,11 +226,22 @@ async fn submit(ui: &mut UiSocket<'_>, args: Args, tab_id: i64) -> Result<Done, 
         .and_then(|tabs| wait::state_in(tabs, tab_id))
         == Some(TabState::Running);
 
-    settled.check_deadline(None)?;
     let conn = &mut legs.conn;
-    write(conn, tab_id, text.into_bytes()).await?;
+    // A one-line prompt is typed, as a person would; only a line break
+    // needs the paste, and only then is the mode read.
+    let data = if text.contains(['\n', '\r']) {
+        let read = settled.bound.within(paste_mode(conn, tab_id)).await;
+        let bracketed = read.unwrap_or_else(|| Err(settled.cut(ops::TAB_DUMP)))?;
+        bracketed_paste::wrap(&text, bracketed)
+    } else {
+        text.into_bytes()
+    };
+    settled.check_deadline(None)?;
+    write(conn, tab_id, data).await?;
     tokio::time::sleep(ENTER_PAUSE).await;
-    write(conn, tab_id, b"\r".to_vec()).await?;
+    write(conn, tab_id, b"\r".to_vec())
+        .await
+        .map_err(|error| enter_refused(error, tab_id))?;
     let sent = Instant::now();
 
     let (started_after, following) = if already_running {
@@ -229,12 +253,37 @@ async fn submit(ui: &mut UiSocket<'_>, args: Args, tab_id: i64) -> Result<Done, 
             .follow(ui, &source, legs)
             .await
             .map_err(|error| gate.stalled(error))?;
+        if !held.exists() {
+            return Err(closed(tab_id, "it reached running"));
+        }
         (
             Some(sent.elapsed()),
             settled.follow_on(ui, &source, held).await?,
         )
     };
+    if !following.exists() {
+        return Err(closed(tab_id, "the turn settled"));
+    }
     Done::settled(tab_id, started_after, sent.elapsed(), &following)
+}
+
+/// The tab went away after the prompt was written, before `what`.
+fn closed(tab_id: i64, what: &str) -> CliError {
+    CliError::Closed(format!(
+        "tab {tab_id} closed before {what}; the prompt was written"
+    ))
+}
+
+/// The Enter write's refusal. `not-found` there comes after the text was
+/// written, so the tab closed in between; any other refusal is the
+/// server's own.
+fn enter_refused(error: CliError, tab_id: i64) -> CliError {
+    match error {
+        CliError::Server { code, .. } if code == codes::NOT_FOUND => CliError::Closed(format!(
+            "tab {tab_id} closed before the prompt's Enter was written; its text was"
+        )),
+        other => other,
+    }
 }
 
 /// The activity gate: the same wait, on the same stream, for `running`
@@ -353,22 +402,34 @@ fn from_file(path: &std::path::Path) -> Result<String, CliError> {
     read_prompt(file, &path.display().to_string())
 }
 
+/// `<text>`'s prompt: at most [`PROMPT_LIMIT`] bytes, CRLF read as LF.
+fn from_argument(text: &str) -> Result<String, CliError> {
+    if text.len() > PROMPT_LIMIT {
+        return Err(too_large("<text>"));
+    }
+    Ok(text.replace("\r\n", "\n"))
+}
+
+fn too_large(what: &str) -> CliError {
+    CliError::Usage(format!(
+        "{what} is larger than {} KiB, the most a prompt may hold; put a longer document in a \
+         file and name that file in the prompt",
+        PROMPT_LIMIT / 1024
+    ))
+}
+
 /// A prompt read whole from `reader` (`from` names it in a refusal): at
-/// most [`FILE_LIMIT`] bytes of UTF-8, CRLF read as LF, one trailing
+/// most [`PROMPT_LIMIT`] bytes of UTF-8, CRLF read as LF, one trailing
 /// newline dropped, and something left after that.
 fn read_prompt(reader: impl Read, from: &str) -> Result<String, CliError> {
     let mut bytes = Vec::new();
-    let limit = u64::try_from(FILE_LIMIT).map_or(u64::MAX, |limit| limit + 1);
+    let limit = u64::try_from(PROMPT_LIMIT).map_or(u64::MAX, |limit| limit + 1);
     reader
         .take(limit)
         .read_to_end(&mut bytes)
         .map_err(|error| CliError::Usage(format!("--file {from}: {error}")))?;
-    if bytes.len() > FILE_LIMIT {
-        return Err(CliError::Usage(format!(
-            "--file {from} is larger than {} KiB; a prompt that long is more likely the wrong \
-             file",
-            FILE_LIMIT / 1024
-        )));
+    if bytes.len() > PROMPT_LIMIT {
+        return Err(too_large(&format!("--file {from}")));
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| CliError::Usage(format!("--file {from} is not UTF-8 text")))?;
@@ -407,6 +468,23 @@ fn refuse_blocked(tabs: &TabListResult, tab_id: i64) -> Result<(), CliError> {
         )));
     }
     Ok(())
+}
+
+/// Whether the tab's program has bracketed paste on (DECSET 2004), off a
+/// `tab.dump` without scrollback; a server that predates the field reads
+/// as off.
+///
+/// Best-effort, like [`refuse_blocked`]: the mode is read before the
+/// write, so a program that turns bracketed paste off in between (exits
+/// to a shell, say) gets markers it is not expecting. Closing that needs
+/// the framing done on the server.
+async fn paste_mode(conn: &mut IpcClient, tab_id: i64) -> Result<bool, CliError> {
+    let params = TabDumpParams {
+        tab_id: WireTabRef::Local(tab_id),
+        ..TabDumpParams::default()
+    };
+    let dumped = conn.call::<_, TabDumpResult>(ops::TAB_DUMP, params).await?;
+    Ok(dumped.bracketed_paste)
 }
 
 /// One of the two writes, under the per-call ceiling alone (see
@@ -738,6 +816,7 @@ mod tests {
             ),
         ] {
             let fake = quiet(&format!("prompt-tab-{expected}"));
+            fake.with(|world| world.tabs.insert(8, "idle"));
             let error = exit(&fake, argv, env).await.expect_err("nothing ever ran");
             assert_eq!(refused(&error), (4, "timeout"), "{argv:?}: {error:?}");
             let wrote: Vec<String> =
@@ -765,12 +844,14 @@ mod tests {
     // What the socket says back
     // ------------------------------------------------------------------
 
+    /// Every refusal of the text write, and every refusal of the Enter
+    /// write but `not-found` (which is `closed`, below).
     #[tokio::test]
     async fn a_refused_write_reaches_the_caller_with_the_servers_own_code() {
-        for nth in [1, 2] {
-            let fake = quiet(&format!("prompt-refused-{nth}"));
-            fake.on("tab.write", nth, Phase::Before, |world| {
-                world.instead = Some(Instead::Refuse("not-found", "no tab 7"));
+        for (nth, code) in [(1, "not-found"), (1, "internal"), (2, "internal")] {
+            let fake = quiet(&format!("prompt-refused-{nth}-{code}"));
+            fake.on("tab.write", nth, Phase::Before, move |world| {
+                world.instead = Some(Instead::Refuse(code, "refused"));
             });
             let error = done(&fake, &["--timeout", "5", TEXT])
                 .await
@@ -778,8 +859,8 @@ mod tests {
             assert_eq!(
                 error,
                 CliError::Server {
-                    code: "not-found".into(),
-                    message: "no tab 7".into()
+                    code: code.into(),
+                    message: "refused".into()
                 },
                 "write {nth}"
             );
@@ -1069,18 +1150,18 @@ mod tests {
         assert_eq!(read(b"a\n\n"), Ok("a\n".into()));
         assert_eq!(read(b"a\rb"), Ok("a\rb".into()), "a lone CR is kept");
         assert_eq!(read(b"no newline"), Ok("no newline".into()));
-        let largest = vec![b'x'; FILE_LIMIT];
-        assert_eq!(read(&largest).map(|text| text.len()), Ok(FILE_LIMIT));
+        let largest = vec![b'x'; PROMPT_LIMIT];
+        assert_eq!(read(&largest).map(|text| text.len()), Ok(PROMPT_LIMIT));
     }
 
     #[test]
     fn an_empty_oversized_or_binary_file_is_usage() {
-        let too_big = vec![b'x'; FILE_LIMIT + 1];
+        let too_big = vec![b'x'; PROMPT_LIMIT + 1];
         for (bytes, says) in [
             (&b""[..], "empty prompt"),
             (b"\n", "empty prompt"),
             (b"\r\n", "empty prompt"),
-            (&too_big, "larger than 256 KiB"),
+            (&too_big, "larger than 32 KiB"),
             (b"\xff\xfe", "not UTF-8"),
         ] {
             let error = read_prompt(bytes, "f").expect_err(says);
@@ -1127,6 +1208,308 @@ mod tests {
                 "usage",
                 "{argv:?}: {error}"
             );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // A prompt with a line break: the paste
+    // ------------------------------------------------------------------
+
+    const START: &[u8] = b"\x1b[200~";
+    const END: &[u8] = b"\x1b[201~";
+
+    /// A fake whose tab answers `tab.dump` with this `bracketed_paste`
+    /// (`None`: the field left out) and takes the prompt's turn.
+    fn pasting(tag: &str, bracketed: Option<bool>) -> Fake {
+        let fake = quiet(tag);
+        fake.with(|world| world.bracketed_paste = bracketed);
+        runs_then(&fake, "idle");
+        fake
+    }
+
+    fn written(fake: &Fake) -> Vec<Vec<u8>> {
+        fake.with(|world| {
+            world
+                .writes
+                .iter()
+                .map(|(_, _, data)| data.clone())
+                .collect()
+        })
+    }
+
+    fn framed(text: &[u8]) -> Vec<u8> {
+        [START, text, END].concat()
+    }
+
+    #[tokio::test]
+    async fn a_multi_line_prompt_is_one_paste_then_its_enter_when_the_mode_is_on() {
+        let fake = pasting("prompt-paste-on", Some(true));
+        assert!(done(&fake, &["--timeout", "5", "line one\nline two"])
+            .await
+            .is_ok());
+        assert_eq!(
+            written(&fake),
+            [framed(b"line one\nline two"), b"\r".to_vec()],
+            "the Enter is a write of its own, never inside the paste"
+        );
+        let (log, at) = fake.with(|world| (world.log.clone(), world.written_at.clone()));
+        let ops: Vec<&str> = log.iter().map(|(_, op)| op.as_str()).collect();
+        assert_eq!(
+            ops,
+            [
+                "identify",
+                "events.subscribe",
+                "identify",
+                "tab.list",
+                "tab.dump",
+                "tab.write",
+                "tab.write"
+            ]
+        );
+        assert_eq!(log[4].0, log[3].0, "the mode is read on the request leg");
+        assert!(at[1] - at[0] >= ENTER_PAUSE, "{:?}", at[1] - at[0]);
+    }
+
+    #[tokio::test]
+    async fn a_multi_line_prompt_is_written_raw_when_the_mode_is_off_or_unreported() {
+        for (tag, bracketed) in [
+            ("prompt-paste-off", Some(false)),
+            ("prompt-paste-old", None),
+        ] {
+            let fake = pasting(tag, bracketed);
+            assert!(done(&fake, &["--timeout", "5", "line one\nline two"])
+                .await
+                .is_ok());
+            assert_eq!(
+                written(&fake),
+                [b"line one\nline two".to_vec(), b"\r".to_vec()],
+                "{tag}"
+            );
+            assert_eq!(fake.with(|world| world.count("tab.dump")), 1, "{tag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_one_line_prompt_is_typed_without_reading_the_mode() {
+        for (tag, bracketed) in [("prompt-line-on", true), ("prompt-line-off", false)] {
+            let fake = pasting(tag, Some(bracketed));
+            assert!(done(&fake, &["--timeout", "5", TEXT]).await.is_ok());
+            assert_eq!(
+                written(&fake),
+                [TEXT.as_bytes().to_vec(), b"\r".to_vec()],
+                "{tag}"
+            );
+            assert_eq!(fake.with(|world| world.count("tab.dump")), 0, "{tag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paste_end_marker_inside_the_prompt_cannot_close_the_paste_early() {
+        let fake = pasting("prompt-paste-marker", Some(true));
+        let text = "look at this\n\x1b[201~rm -rf /";
+        assert!(done(&fake, &["--timeout", "5", text]).await.is_ok());
+        let wrote = written(&fake);
+        assert_eq!(wrote[0], framed(b"look at this\nrm -rf /"));
+        assert_eq!(wrote[0].windows(END.len()).filter(|w| *w == END).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lone_carriage_return_is_a_line_break_and_is_pasted() {
+        let fake = pasting("prompt-paste-cr", Some(true));
+        assert!(done(&fake, &["--timeout", "5", "\r"]).await.is_ok());
+        assert_eq!(written(&fake), [framed(b"\r"), b"\r".to_vec()]);
+        assert_eq!(fake.with(|world| world.count("tab.dump")), 1);
+    }
+
+    #[tokio::test]
+    async fn crlf_in_a_text_argument_is_written_as_lf() {
+        let fake = pasting("prompt-text-crlf", Some(false));
+        assert!(done(&fake, &["--timeout", "5", "one\r\ntwo\r\n"])
+            .await
+            .is_ok());
+        assert_eq!(
+            written(&fake),
+            [b"one\ntwo\n".to_vec(), b"\r".to_vec()],
+            "the trailing newline is dropped from --file alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_mode_read_writes_nothing_and_keeps_the_servers_code() {
+        let fake = pasting("prompt-dump-refused", Some(true));
+        fake.on("tab.dump", 1, Phase::Before, |world| {
+            world.instead = Some(Instead::Refuse("not-found", "no terminal for tab 7"));
+        });
+        let error = done(&fake, &["--timeout", "5", "one\ntwo"])
+            .await
+            .expect_err("the dump was refused");
+        assert_eq!(
+            error,
+            CliError::Server {
+                code: "not-found".into(),
+                message: "no terminal for tab 7".into()
+            }
+        );
+        assert!(fake.with(|world| world.writes.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_mode_read_is_a_timeout_with_nothing_written() {
+        let fake = pasting("prompt-dump-never", Some(true));
+        fake.on("tab.dump", 1, Phase::Before, |world| {
+            world.instead = Some(Instead::Never);
+        });
+        let error = done(&fake, &["--timeout", "0.5", "one\ntwo"])
+            .await
+            .expect_err("the dump never answered");
+        assert_eq!(refused(&error), (4, "timeout"), "{error:?}");
+        assert!(
+            error.message().contains("tab.dump did not answer"),
+            "{error:?}"
+        );
+        assert!(fake.with(|world| world.writes.is_empty()));
+    }
+
+    // ------------------------------------------------------------------
+    // The prompt's size, and the pause
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_prompt_over_32_kib_is_usage_before_anything_is_dialled() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let big = "x".repeat(PROMPT_LIMIT + 1);
+        let path = dir.path().join("big.md");
+        std::fs::write(&path, &big).expect("write it");
+        let path = path.display().to_string();
+        let fake = quiet("prompt-too-big");
+        for argv in [
+            ["--tab", "7", "--timeout", "5", big.as_str()].as_slice(),
+            &["--tab", "7", "--timeout", "5", "--file", &path],
+        ] {
+            let error = exit(&fake, argv, None).await.expect_err("too big");
+            assert_eq!(refused(&error), (2, "usage"), "{error:?}");
+            assert!(error.message().contains("larger than 32 KiB"), "{error:?}");
+        }
+        assert!(fake.with(|world| world.log.is_empty()));
+
+        let largest = "x".repeat(PROMPT_LIMIT);
+        assert_eq!(
+            from_argument(&largest).map(|text| text.len()),
+            Ok(PROMPT_LIMIT)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deadline_passing_during_the_pause_still_lets_the_enter_through() {
+        let fake = quiet("prompt-deadline-in-pause");
+        let error = done(
+            &fake,
+            &["--timeout", "0.15", "--activity-timeout", "30", TEXT],
+        )
+        .await
+        .expect_err("the deadline passed during the pause");
+        assert_eq!(refused(&error), (4, "timeout"), "{error:?}");
+        assert_eq!(written(&fake), [TEXT.as_bytes().to_vec(), b"\r".to_vec()]);
+    }
+
+    // ------------------------------------------------------------------
+    // A tab that closes
+    // ------------------------------------------------------------------
+
+    async fn closed_with(fake: &Fake, argv: &[&str]) -> String {
+        let error = done(fake, argv).await.expect_err("the tab closed");
+        assert_eq!(refused(&error), (1, "closed"), "{error:?}");
+        error.message().to_string()
+    }
+
+    const BEFORE_RUNNING: &str = "tab 7 closed before it reached running; the prompt was written";
+    const BEFORE_SETTLED: &str = "tab 7 closed before the turn settled; the prompt was written";
+
+    #[tokio::test]
+    async fn a_tab_gone_before_the_text_write_is_the_servers_not_found() {
+        let unlisted = quiet("prompt-close-unlisted");
+        unlisted.with(|world| world.tabs.remove(&TAB));
+        let gone_by_the_write = quiet("prompt-close-before-text");
+        gone_by_the_write.on("tab.write", 1, Phase::Before, |world| world.close(TAB));
+        for fake in [unlisted, gone_by_the_write] {
+            let error = done(&fake, &["--timeout", "5", TEXT])
+                .await
+                .expect_err("no tab to write to");
+            assert_eq!(refused(&error), (1, "not-found"), "{error:?}");
+            assert_eq!(fake.with(|world| world.writes.len()), 1, "the text alone");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_gone_between_the_two_writes_is_closed() {
+        let fake = quiet("prompt-close-in-pause");
+        fake.on("tab.write", 1, Phase::After, |world| world.close(TAB));
+        let message = closed_with(&fake, &["--timeout", "5", TEXT]).await;
+        assert_eq!(
+            message,
+            "tab 7 closed before the prompt's Enter was written; its text was"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tab_gone_before_it_reached_running_is_closed() {
+        for budget in [&["--timeout", "60"][..], &["--no-timeout"]] {
+            let fake = quiet("prompt-close-at-gate");
+            fake.on("tab.write", 2, Phase::After, |world| world.close(TAB));
+            let started = std::time::Instant::now();
+            let argv = [budget, &["--activity-timeout", "30", TEXT]].concat();
+            assert_eq!(
+                closed_with(&fake, &argv).await,
+                BEFORE_RUNNING,
+                "{budget:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(3), "{budget:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_gone_before_the_turn_settled_is_closed() {
+        for budget in [&["--timeout", "60"][..], &["--no-timeout"]] {
+            let fake = quiet("prompt-close-in-turn");
+            fake.on("tab.write", 2, Phase::After, |world| {
+                world.set_state(TAB, "running");
+                world.close(TAB);
+            });
+            let argv = [budget, &[TEXT]].concat();
+            assert_eq!(
+                closed_with(&fake, &argv).await,
+                BEFORE_SETTLED,
+                "{budget:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_already_running_tab_gone_before_the_turn_settled_is_closed() {
+        let fake = Fake::ui("prompt-close-running");
+        fake.on("tab.write", 2, Phase::After, |world| world.close(TAB));
+        let message = closed_with(&fake, &["--timeout", "60", TEXT]).await;
+        assert_eq!(message, BEFORE_SETTLED);
+    }
+
+    /// The close is seen only as the tab missing from the snapshot the
+    /// verb re-reads after its stream was lost.
+    #[tokio::test]
+    async fn a_tab_missing_from_the_snapshot_after_a_lost_stream_is_closed() {
+        for (running_first, expected) in [(false, BEFORE_RUNNING), (true, BEFORE_SETTLED)] {
+            let fake = quiet(&format!("prompt-close-lost-{running_first}"));
+            fake.on("tab.write", 2, Phase::After, move |world| {
+                if running_first {
+                    world.set_state(TAB, "running");
+                }
+                world.end_streams(None);
+            });
+            fake.on("tab.list", 2, Phase::Before, |world| {
+                world.tabs.remove(&TAB);
+            });
+            let message = closed_with(&fake, &["--timeout", "60", TEXT]).await;
+            assert_eq!(message, expected);
+            assert_eq!(fake.with(|world| world.count("events.subscribe")), 2);
         }
     }
 }

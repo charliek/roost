@@ -925,9 +925,26 @@ fn tab_dump_vectors_decode_into_their_typed_shapes() {
                 "README.md".into(),
                 "/tmp $ clear".into(),
             ],
+            bracketed_paste: false,
         }
     );
     round_trip(&result);
+}
+
+#[test]
+fn tab_dump_vector_with_bracketed_paste_decodes_and_round_trips() {
+    let raw = read_vector("tab.dump.bracketed_paste.response.json");
+    let resp: roost_ipc::messages::Response =
+        serde_json::from_str(&raw).expect("decode response envelope");
+    assert!(resp.ok);
+    let result: TabDumpResult =
+        serde_json::from_value(resp.result.expect("result body")).expect("decode dump result");
+    assert!(result.bracketed_paste);
+    round_trip(&result);
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["bracketed_paste"],
+        serde_json::Value::Bool(true)
+    );
 }
 
 /// The compatibility matrix's "old server → new client" row: a

@@ -718,6 +718,13 @@ pub enum TabCmd {
 }
 
 impl TabCmd {
+    /// A read of the screen, which first takes in every chunk the reader
+    /// has already queued, so it shows output — and modes such as
+    /// bracketed paste — that the tab printed before it was asked.
+    fn reads_screen(&self) -> bool {
+        matches!(self, TabCmd::Dump { .. } | TabCmd::DumpResolved(_))
+    }
+
     /// Whether this command can change the tab's geometry — the ones the
     /// task first ingests every chunk the reader has already queued
     /// ahead of, so output read before a resize reaches every client
@@ -1103,7 +1110,7 @@ impl TabTask {
                 },
                 cmd = cmd_rx.recv(), if cmd_open => match cmd {
                     Some(cmd) => {
-                        if cmd.may_regrid(&self.sizes) {
+                        if cmd.may_regrid(&self.sizes) || cmd.reads_screen() {
                             self.ingest_queued(&mut bytes_rx);
                         }
                         self.handle(cmd).await;
@@ -1878,6 +1885,7 @@ impl TabTask {
             rows_text: grid.into_iter().map(|row| row.text).collect(),
             scrollback_rows,
             scrollback_text,
+            bracketed_paste: self.vt.terminal.mode_get(2004),
         })
     }
 

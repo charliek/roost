@@ -4616,6 +4616,10 @@
     },
     "TabDumpResult": {
       "properties": {
+        "bracketed_paste": {
+          "default": false,
+          "type": "boolean"
+        },
         "cols": {
           "format": "uint32",
           "minimum": 0,

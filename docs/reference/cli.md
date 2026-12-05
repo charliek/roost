@@ -348,12 +348,16 @@ race between them:
 2. **The block check**: if that snapshot shows the tab waiting on a
    person or at a password prompt, exit 1 `blocked` with nothing
    written (below), unless `--force`.
-3. `tab.write` the text, on the request connection that subscription
-   checked the identity of. `--timeout` is checked once just before
-   this write (passed: exit 4 `timeout`, nothing written); from the text
-   write to the Enter the verb does not stop for `--timeout`, only for a
-   write the server does not answer at all.
-4. `tab.write` `\r` on that same connection, as a separate write, **200 ms
+3. **The paste mode**, for a prompt with a line break only: `tab.dump`
+   the tab, without scrollback, on the request connection that
+   subscription checked the identity of, to read whether its program has
+   bracketed paste on (below).
+   A refusal ends the verb with the server's code and nothing written.
+4. `tab.write` the text, on that same connection. `--timeout` is checked
+   once just before this write (passed: exit 4 `timeout`, nothing
+   written); from the text write to the Enter the verb does not stop for
+   `--timeout`, only for a write the server does not answer at all.
+5. `tab.write` `\r` on that same connection, as a separate write, **200 ms
    after the text**. An app that reads the text and the Enter in one read
    takes them as one paste, and an Enter inside a paste is not a submit;
    right after a turn ends an agent can be too busy to read between two
@@ -362,11 +366,15 @@ race between them:
    the Enter always follows, even if `--timeout` runs out during the text
    write or the beat, so the text is never left unsubmitted by the verb
    itself; the deadline is checked at the next step.
-5. **The activity gate**: within `--activity-timeout`, or whatever
+6. **The activity gate**: within `--activity-timeout`, or whatever
    `--timeout` has left, whichever is sooner, the tab must reach
    `running`. Otherwise exit 4 `stalled`.
-6. **The settled wait**: until the tab's state is one of `--until`.
+7. **The settled wait**: until the tab's state is one of `--until`.
    Then exit 0.
+
+From the Enter on, a tab that goes away ends the verb at once with exit 1
+`closed`, under `--no-timeout` too: seen on the stream, or as the tab
+missing from the snapshot re-read after a lost stream.
 
 Both writes go on the subscribed connection so the prompt and the wait
 cannot straddle a restart, and the stream is fenced first so a turn that
@@ -375,14 +383,43 @@ exactly what a `tab send` and a separate `wait --state running` can miss.
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `<text>` | positional | — | The prompt. Written as-is; Enter follows as a second write, 200 ms later. Exactly one of this and `--file` (exit 2 otherwise) |
-| `--file` | path, or `-` for stdin | — | Read the prompt from a file. It must be UTF-8 and at most 256 KiB; CRLF is read as LF and one trailing newline is dropped, and what is left must not be empty — each of these is `usage` (exit 2). The prompt is read whole before anything is dialled and before the `--timeout` clock starts, so `--file -` waits for stdin's EOF first. The text then goes to the tab raw, like `<text>`, with no bracketed paste around it: an agent's input box takes its line feeds as new lines of one prompt (Claude Code 2.1.337 and Antigravity CLI 1.5.24 do), and a shell at its prompt would run each line |
+| `<text>` | positional | — | The prompt, at most 32 KiB (over it is `usage`, exit 2, with nothing dialled); CRLF is read as LF. Typed as-is when it is one line, pasted or written raw when it holds a line break (below); Enter follows as a second write, 200 ms later. Exactly one of this and `--file` (exit 2 otherwise) |
+| `--file` | path, or `-` for stdin | — | Read the prompt from a file. It must be UTF-8 and at most 32 KiB; CRLF is read as LF and one trailing newline is dropped, and what is left must not be empty — each of these is `usage` (exit 2). The prompt is read whole before anything is dialled and before the `--timeout` clock starts, so `--file -` waits for stdin's EOF first. It then goes to the tab by the same rule as `<text>` |
 | `--force` | flag | `false` | Write even when the tab is waiting on a person or at a password prompt. Also the answer when a tab reads `waiting` with no dialog on screen (below) |
 | `--tab` | bare id | `$ROOST_TAB_ID` | Target tab; exits 2 with neither ([why](#which-tab-a-command-acts-on)). A host tab (`h<host>.<id>`) is refused |
 | `--activity-timeout` | float | `5.0` | How long the tab has to reach `running` after the prompt. Never outlasts `--timeout` |
 | `--until` | string, repeatable | `idle`, `needs_input` | A state the turn may settle in (`none`/`running`/`needs_input`/`idle`) |
 | `--timeout` | float | — | Give up after this many seconds, every call to the socket included. **Required** unless `--no-timeout`: how long a turn takes is not something this verb can guess, so it has no default. `0`, a negative, `inf` and `nan` are all `usage` (exit 2) |
 | `--no-timeout` | flag | `false` | Wait for as long as the turn takes. Cannot be combined with `--timeout` |
+
+**One line is typed; several are pasted.** A prompt with no line feed
+and no carriage return is written as-is, as a person would type it, and
+the paste mode is not read. One that holds either is framed for the
+tab's program: when the `tab.dump` of step 3 reports `bracketed_paste:
+true` (the program has turned on DECSET 2004), the text goes in as one
+paste, between `ESC[200~` and `ESC[201~`, with any such marker inside it
+removed so the prompt cannot end the paste early. The Enter is never
+inside the paste. Claude Code 2.1.337 and Antigravity CLI 1.5.24 both
+have bracketed paste on at their prompt, so a multi-line prompt reaches
+each as one paste and one message, checked up to 32 KiB. When the mode is
+off, or the server predates the field, the text goes in raw: an agent's
+input box that reads a line feed as a new line takes it whole, but a
+program that reads a line feed as Enter submits at the first line, and a
+shell at its prompt runs each line. The read is
+**best-effort**, like the block check: a program that turns bracketed
+paste off between the read and the write (it exits to a shell, say)
+receives markers it is not expecting. On the UI socket a tab opened a
+moment ago answers the `tab.dump` `not-found` until the window holds its
+terminal, where a one-line prompt would have gone through: wait for the
+tab's program first, as [`wait --text`](#wait) on its prompt does.
+`tab dump --json` shows `bracketed_paste`, so you can see which form a
+tab would get.
+
+**A prompt is at most 32 KiB.** Under a session, a tab's queued input
+past 64 KiB loses its oldest entry, so a prompt still queued when its
+Enter arrives could be dropped for it; at 32 KiB the prompt, its paste
+markers and the Enter always fit. A longer document belongs in a file
+the prompt names.
 
 **Two caveats.** The gate is **temporal, not causal**: it asks whether
 the tab reached `running` after the fence, not whether this prompt is
@@ -438,9 +475,10 @@ once, and only against the same process. The writes are never repeated.
 | 4 `stalled` | The tab reached no `running` within `--activity-timeout` of the prompt. The text and the Enter *were* written, so the turn may yet start — read the tab with `tab dump` before sending anything again. If it shows your text still sitting in the agent's input box (the agent took the Enter as part of a paste), send Enter on its own to that tab with `tab send --tab <id> --bytes '\r'` rather than prompting again |
 | 4 `timeout` | `--timeout` ran out, whether in the gate or in the settled wait. `--timeout` always wins over `--activity-timeout` and keeps its own code |
 | 1 `blocked` | The tab is waiting on a person or at a password prompt; nothing was written. Pass `--force` to write anyway |
-| 2 `usage` | No `--tab` and no `ROOST_TAB_ID` (checked first, before the budget), a host `--tab`, a missing or non-positive `--timeout` with no `--no-timeout`, a non-positive `--activity-timeout`, both or neither of `<text>` and `--file`, or a `--file` that cannot be read, is not UTF-8, is over 256 KiB or holds an empty prompt |
+| 1 `closed` | The tab went away after the prompt's text was written: before the Enter could be (`its text was`), before it reached `running`, or before the turn settled (`the prompt was written`). The verb returns as soon as the tab is gone, under `--no-timeout` too. Read what the tab's agent left behind rather than prompting again |
+| 2 `usage` | No `--tab` and no `ROOST_TAB_ID` (checked first, before the budget), a host `--tab`, a missing or non-positive `--timeout` with no `--no-timeout`, a non-positive `--activity-timeout`, both or neither of `<text>` and `--file`, a `<text>` over 32 KiB, or a `--file` that cannot be read, is not UTF-8, is over 32 KiB or holds an empty prompt |
 | 1 `unsupported` | This server serves no event stream |
-| 1 *the server's own* | Either `tab.write` was refused — `not-found` for a tab with no live PTY, say — passed through verbatim |
+| 1 *the server's own* | The paste-mode `tab.dump` or the text's `tab.write` was refused, or the Enter's `tab.write` for anything but `not-found`; passed through verbatim. `not-found` means nothing was written: the tab was gone, or on the UI socket its window does not hold its terminal yet |
 | 1 `connection` | The stream was lost twice, the Roost serving the tab changed, or a call went unanswered for 30 s under `--no-timeout` |
 
 With `--json`, success prints:
@@ -561,7 +599,7 @@ These compose: `--after-tab X --focus -- <cmd>` is the "open a command in a tab 
 
 **`tab send` needs no credential.** A write needs none on a UI socket (`--target mac|linux|iced`) or a **host session's own socket** (reached with `--target session` or `--socket <path>`, e.g. one a `roostctl session start` daemon owns) alike: same-UID access to the socket is the whole boundary, and there is no authority layer above it to present anything to. There is deliberately no `--lease` flag and never was one worth adding back — argv leaks through shell history and `ps`, and there is nothing on this wire a flag like that could still mean.
 
-`tab dump` reads the tab's live terminal viewport as text — the determinism backbone for tests: assert on exact content instead of matching pixels. Plain output is one line per visible row (trailing blanks trimmed); `--json` adds dimensions and cursor. Backed by the `tab.dump` IPC op — see [ipc.md](ipc.md). Under `local-backend = session` a bare id (from `--tab`, `ROOST_TAB_ID`, or the active tab) is read from the session `identify.local_session_socket` names, as [`wait`](#wait) reads it, because the UI holds a terminal only for the tab it is showing; an `h<host>.<id>` still reads the UI's.
+`tab dump` reads the tab's live terminal viewport as text — the determinism backbone for tests: assert on exact content instead of matching pixels. Plain output is one line per visible row (trailing blanks trimmed); `--json` adds dimensions, cursor, and `bracketed_paste` — `true` when the tab's program has turned bracketed paste on (DECSET 2004), so a [`tab prompt`](#tab-prompt) with a line break would be pasted. Backed by the `tab.dump` IPC op — see [ipc.md](ipc.md). Under `local-backend = session` a bare id (from `--tab`, `ROOST_TAB_ID`, or the active tab) is read from the session `identify.local_session_socket` names, as [`wait`](#wait) reads it, because the UI holds a terminal only for the tab it is showing; an `h<host>.<id>` still reads the UI's.
 
 **`--scrollback <N>`** widens the read to `N` rows of history above the viewport. In plain mode the history rows print **first, with no separator**, so `roostctl tab dump --scrollback 200 --tab 5 | grep …` keeps working over the larger window rather than needing a new parse; `--json` carries them as `scrollback_text` beside a `scrollback_rows` count of everything that was available. The rows are anchored on the viewport that was dumped, so the last history row is always the one directly above the first visible row, even on a tab the user has scrolled up. Asking for more than exists — or more than the server's 10 000-row cap — is **clamped, not refused**: `--scrollback 1000000` is a legitimate way to say "all of it".
 
@@ -1704,6 +1742,7 @@ failed), the line is a JSON envelope instead:
 | 1 | `checks-failed` | `doctor` found a failing check; the report itself is on stdout |
 | 1 | `failed` | Something on this machine outside the wire: a file that could not be written, a binary that could not be found, an unset `$HOME`, stdout that could not be written for a reason other than its reader closing, or [`skill install`](#skill-install) refusing to replace what it did not write |
 | 1 | `blocked` | `tab prompt` found the tab waiting on a person (a permission, trust or question block) or at a password prompt and wrote nothing; `--force` writes anyway. CLI-local: no server answers this code |
+| 1 | `closed` | `tab prompt`'s tab went away after at least the prompt's text was written. A server's `not-found` from `tab prompt` means nothing was. CLI-local: no server answers this code |
 | 3 | `not-running` | `session status` found no session running |
 | 4 | `timeout` | `wait`'s or `tab prompt`'s condition did not hold before `--timeout` |
 | 4 | `stalled` | `tab prompt` wrote the prompt and the tab reached no `running` within `--activity-timeout`. CLI-local: no server answers this code |

@@ -927,6 +927,16 @@ enum TabCmd {
     /// with `tab send --tab <id> --bytes '\r'` rather than prompting
     /// again.
     ///
+    /// A prompt is at most 32 KiB, and CRLF is read as LF. One line is
+    /// typed as-is. A prompt with a line break is pasted when the tab's
+    /// program has bracketed paste on, read with a `tab.dump` just before
+    /// the write; that read is best-effort, as the program can change the
+    /// mode in between, and a refused read ends the verb with nothing
+    /// written. It is typed raw when the mode is off or the server
+    /// predates the field, where a program that reads a line feed as
+    /// Enter submits at the first line. The Enter is never inside the
+    /// paste.
+    ///
     /// The stream is subscribed and fenced **before** the writes, and
     /// both writes go on the connection that subscription checked the
     /// identity of — so a turn that starts and ends quickly cannot slip
@@ -951,9 +961,11 @@ enum TabCmd {
     /// is the answer then.
     ///
     /// Exits 4 `stalled` when the tab reaches no `running` within
-    /// `--activity-timeout`, 4 `timeout` when `--timeout` runs out, and
-    /// 1 `unsupported` against a Roost that serves no event stream —
-    /// there is no polling fallback.
+    /// `--activity-timeout`, 4 `timeout` when `--timeout` runs out, 1
+    /// `closed` when the tab goes away after the prompt's text was
+    /// written (a `not-found` means nothing was), and 1 `unsupported`
+    /// against a Roost that serves no event stream — there is no polling
+    /// fallback.
     ///
     /// Prints `{"tab_id","started_after_ms","settled":{"state"},"after_ms"}`
     /// under `--json`, and one line with the same facts without it. Both
