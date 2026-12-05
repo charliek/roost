@@ -395,29 +395,6 @@ pub(crate) fn leg() -> Duration {
     session_launch::IPC_TIMEOUT.mul_f64(scale())
 }
 
-/// What `session.set_agent_hooks` gets instead of [`leg`].
-///
-/// Every other control-plane op is a lookup or a workspace mutation.
-/// This one runs a real install on the far side — up to five agents'
-/// config files, under an advisory `flock`, on a `$HOME` that is often
-/// NFS-mounted on exactly the kind of box people keep host sessions on.
-const AGENT_HOOKS_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// How long one queued op may take on the wire.
-///
-/// A timeout still drops the connection, for the reason every other one
-/// does: `IpcClient` is strictly sequential, so abandoning a request
-/// mid-flight would leave its reply on the stream to be read as the next
-/// op's. That is why this budget is generous rather than lenient — the
-/// point is that a slow ensure never reaches it.
-fn op_budget(op: &str) -> Duration {
-    if op == ops::SESSION_SET_AGENT_HOOKS {
-        AGENT_HOOKS_TIMEOUT.mul_f64(scale())
-    } else {
-        leg()
-    }
-}
-
 /// What an explicit Connect gives a spawned daemon: the ladder's own
 /// defaults, which are derived from the daemon's waits rather than from
 /// how patient this particular client feels.
@@ -1840,7 +1817,7 @@ async fn run_intent(live: &mut Live, mut intent: HostIntent) -> IntentOutcome {
     let params = std::mem::take(&mut intent.params);
 
     let op = intent.op.clone();
-    let sent = tokio::time::timeout(op_budget(&op), live.control.call_raw(&op, params)).await;
+    let sent = tokio::time::timeout(leg(), live.control.call_raw(&op, params)).await;
     match sent {
         Ok(Ok(result)) => {
             intent.answer(Ok(result));
@@ -3474,14 +3451,6 @@ mod tests {
             message: "nope".into(),
         });
         assert!(matches!(other, AttemptError::Transport(_)));
-    }
-
-    /// The op that runs a five-agent install on a possibly NFS-mounted
-    /// `$HOME` does not share the budget sized for a `tab.list`.
-    #[test]
-    fn the_agent_hooks_op_gets_its_own_budget() {
-        assert!(op_budget(ops::SESSION_SET_AGENT_HOOKS) > op_budget(ops::TAB_LIST));
-        assert_eq!(op_budget(ops::TAB_LIST), leg());
     }
 
     // ---- the upload lane (plan 047 §3.3) -------------------------------

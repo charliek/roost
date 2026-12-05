@@ -49,37 +49,24 @@ pub(crate) enum EngineFeed {
     /// the per-tab attach state on the main thread (plan 037 §3.3).
     HostTab(TabKey, crate::app::host_tab::HostTabFrame),
     UiRequest(UiRequest),
-    /// The startup agent-hooks ensure finished on the blocking pool
-    /// (plan 046 §3.7). It rides the feed for the reason a git-metrics
-    /// probe does: the work is file I/O under a `flock` and cannot go
-    /// near the event-loop thread, while the toast it produces can only
-    /// be set there.
-    AgentHooks(crate::app::agent_hooks::AgentHooksEnsured),
-    /// The startup retire of file entries this build no longer needs
-    /// finished on the blocking pool, for [`Self::AgentHooks`]'s reason.
+    /// The startup retire of the file entries an older Roost wrote
+    /// finished on the blocking pool. It rides the feed for the reason a
+    /// git-metrics probe does: the work is file I/O under a `flock` and
+    /// cannot go near the event-loop thread, while the toast it produces
+    /// can only be set there.
     AgentRetire(crate::app::agent_hooks::AgentRetired),
-    /// One host answered `session.set_agent_hooks` (plan 046 §3.4).
-    ///
-    /// It rides the feed rather than being awaited anywhere because the
-    /// op is *queued* after a connect, never chained into it: the reply
-    /// can arrive many seconds later (a network-mounted `$HOME`), and
-    /// whatever it says must not be able to delay — or fail — the
-    /// attachment that asked for it. Boxed: the result carries five
-    /// vectors, and every feed item pays for the largest variant.
-    HostAgentHooks(Box<crate::app::agent_hooks::HostAgentHooks>),
-    /// `agent.set_hooks` wrote this machine's own key and reconciled its
-    /// files (plan 064 §3.4). Off the thread for [`Self::AgentHooks`]'s
-    /// reason; on the feed because the two things left to do — the
-    /// running UI's in-memory `agent-hooks` value and the receipt toast
-    /// — are both main-thread state. Boxed like its host sibling.
+    /// `agent.set_hooks` wrote this machine's agent keys (plan 064 §3.4).
+    /// Off the thread for [`Self::AgentRetire`]'s reason; on the feed
+    /// because the running UI's in-memory keys are main-thread state.
     AgentHooksSet(Box<crate::app::agent_hooks::AgentHooksSet>),
     /// A read-only `roost_agent_install::status` walk finished for the
-    /// consent card (plan 064 §3.5) — the five agents' config files,
-    /// read off the UI thread for [`Self::AgentHooks`]'s reason. The
-    /// card it raises can only be raised on the main thread. Boxed: it
-    /// carries five rows with their file lists.
+    /// Agent Integration card (plan 064 §3.5) — the agents' config
+    /// files, read off the UI thread for [`Self::AgentRetire`]'s reason.
+    /// The card it raises can only be raised on the main thread. Boxed: it
+    /// carries a row per agent.
     AgentHooksSurvey(Box<crate::app::agent_hooks::AgentHooksSurvey>),
-    /// The consent card's Apply was refused or could not finish.
+    /// The Agent Integration card's Apply was refused or could not
+    /// finish.
     ///
     /// `agent.set_hooks` answers its *caller*, and when the caller is a
     /// dialog the user just confirmed, the answer has nowhere else to

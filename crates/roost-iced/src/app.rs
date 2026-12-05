@@ -31,12 +31,12 @@ use roost_engine::{
     WorkspaceEvent,
 };
 use roost_ipc::messages::{
-    AgentHooksOutcome, AgentHooksSkipped, AgentSetHooksAgents, AgentSetHooksResult,
-    AppLastActivationResult, AppMenuDumpResult, AppNotificationStatusResult, AppRenderStatsResult,
-    AppUpdateStatusResult, HostConnectStatus, HostConnectionResult, HostStatus, HostStatusResult,
-    PaletteItemView, PalettePresentResult, PaletteStateResult, Project, SidebarDumpAgentRow,
-    SidebarDumpHost, SidebarDumpHostProject, SidebarDumpHostTab, SidebarDumpProject,
-    SidebarDumpResult, SidebarDumpSection, WindowMetricsResult,
+    AgentHooksOutcome, AgentSetHooksAgents, AgentSetHooksResult, AppLastActivationResult,
+    AppMenuDumpResult, AppNotificationStatusResult, AppRenderStatsResult, AppUpdateStatusResult,
+    HostConnectStatus, HostConnectionResult, HostStatus, HostStatusResult, PaletteItemView,
+    PalettePresentResult, PaletteStateResult, Project, SidebarDumpAgentRow, SidebarDumpHost,
+    SidebarDumpHostProject, SidebarDumpHostTab, SidebarDumpProject, SidebarDumpResult,
+    SidebarDumpSection, WindowMetricsResult,
 };
 use roost_ipc::paths::{BundleProfile, BundleProfileKind};
 use roost_ipc::program_status::StatusEvent;
@@ -660,8 +660,8 @@ fn modal_buttons<'a>(
     buttons.spacing(8).align_y(Alignment::Center)
 }
 
-/// The agent-hooks consent card's contents (plan 064 §3.5): the lede,
-/// one row per agent, the footer, and the two buttons.
+/// The Agent Integration card's contents (plan 064 §3.5): the lede, one
+/// row per agent, the footer, and the two buttons.
 ///
 /// Every string it draws comes from [`agent_hooks_dialog`], which is
 /// also what `app.dialog_dump` reports — one source, so the card and the
@@ -678,9 +678,11 @@ fn agent_hooks_body<'a>(
     for (index, entry) in draft.rows().iter().enumerate() {
         body = body.push(agent_hooks_row(chrome, draft, index, entry));
     }
-    if let Some(line) = draft.built_in_line() {
-        body = body.push(text(line).size(11).color(chrome.muted_text));
-    }
+    body = body.push(
+        text(draft.built_in_line())
+            .size(11)
+            .color(chrome.muted_text),
+    );
     body = body.push(text(draft.footer()).size(11).color(chrome.muted_text));
     body.push(modal_buttons(
         chrome,
@@ -695,9 +697,8 @@ fn agent_hooks_body<'a>(
     ))
 }
 
-/// One agent's row: the switch, the name, the found chip, the files the
-/// install would touch, and — in preferences mode — where that agent
-/// stands right now.
+/// One agent's row: the switch, the name, the found chip, and where that
+/// agent stands right now.
 fn agent_hooks_row<'a>(
     chrome: &ChromePalette,
     draft: &'a agent_hooks_dialog::AgentHooksDraft,
@@ -717,14 +718,11 @@ fn agent_hooks_row<'a>(
     ]
     .spacing(8)
     .align_y(Alignment::Center)];
-    for file in &entry.files {
-        detail = detail.push(text(file.as_str()).size(10).color(chrome.muted_text));
-    }
     if let Some(status) = &entry.status {
         detail = detail.push(text(status.as_str()).size(10).color(chrome.muted_text));
     }
     detail = detail.push(
-        text(agent_hooks_dialog::note(entry.agent, draft.mode()))
+        text(agent_hooks_dialog::note(entry.agent))
             .size(10)
             .color(chrome.muted_text),
     );
@@ -3386,30 +3384,21 @@ pub struct App {
     notice_generation: notice::NoticeGeneration,
     /// This profile's UI log, as a notice names it.
     log_path: String,
-    /// The one startup agent-hooks ensure has been started (plan 046
-    /// §3.7). `window_opened` also runs on every focus change, so this
-    /// is what keeps a startup act from becoming a focus act.
-    agent_hooks_started: bool,
-    /// The startup retire's own once-per-process latch: it runs whatever
-    /// `agent-hooks` says, where the ensure runs only for an allow-list.
+    /// The startup retire has been started. `window_opened` also runs on
+    /// every focus change, so this is what keeps a startup act from
+    /// becoming a focus act.
     agent_retire_started: bool,
-    /// The one first-run consent card this process gets (plan 064 §3.5).
-    /// Beside `agent_hooks_started` rather than folded into it: the two
-    /// answer different questions about the same `window_opened`, which
-    /// every focus change runs. See `agent_hooks::claim_first_run`.
-    agent_hooks_card_raised: bool,
     /// The survey whose result may still open a card, and the counter it
-    /// comes from. Two surveys can be in flight — the startup probe and
-    /// a palette activation, or two activations — and only the newest
-    /// may act; see [`agent_hooks::AgentHooksSurvey::id`].
+    /// comes from. Two palette activations can each have a survey in
+    /// flight, and only the newest may act; see
+    /// [`agent_hooks::AgentHooksSurvey::id`].
     agent_hooks_survey: Option<u64>,
     agent_hooks_surveys: u64,
     /// The last `agent.set_hooks` ticket issued — see
-    /// [`agent_hooks::AgentHooksApply`]. Only this one's answer is
-    /// applied to `config` and to the receipt toast.
+    /// [`agent_hooks::AgentHooksApply`].
     agent_hooks_applies: u64,
-    /// The agent-hooks toast, waiting for the end of the drain that
-    /// produced it. Held rather than set on arrival so nothing later in
+    /// The agent toast, waiting for the end of the drain that produced
+    /// it. Held rather than set on arrival so nothing later in
     /// the same batch — a PTY error, an OSC action — can replace it
     /// before a frame ever renders it. See
     /// [`Self::show_agent_hooks_toast`].
@@ -3998,9 +3987,7 @@ impl App {
             notice_generation: notice::NoticeGeneration::default(),
             log_path: profile.log_path().display().to_string(),
             durability: BTreeMap::new(),
-            agent_hooks_started: false,
             agent_retire_started: false,
-            agent_hooks_card_raised: false,
             agent_hooks_survey: None,
             agent_hooks_surveys: 0,
             agent_hooks_applies: 0,
@@ -4472,43 +4459,16 @@ impl App {
         self.init_notifications();
         self.follow_system_accent();
         self.follow_app_activation();
-        // Last, and off this thread: the agent-hooks ensure reads and
-        // writes the user's dotfiles under an advisory lock (plan 046
-        // §3.7). The window is up by the time its toast can land, which
-        // is the whole reason it is started from here rather than from
-        // `bootstrap`. Once per process — this function also runs on
-        // every focus and unfocus.
-        let start = agent_hooks::spawn_ensure(
-            &mut self.agent_hooks_started,
+        // Last, and off this thread: the retire reads and writes the
+        // user's dotfiles under an advisory lock. The window is up by the
+        // time its toast can land, which is the whole reason it is
+        // started from here rather than from `bootstrap`.
+        agent_hooks::spawn_retire(
             &mut self.agent_retire_started,
             &self.runtime_handle,
             &self.feed_tx,
-            &self.config,
             self.local_backend == LocalBackendMode::Session,
         );
-        // Nobody has answered the key yet, so ask — once per process,
-        // never under the harness fence, and only once the status walk
-        // has said there is an agent here to ask about (plan 064 §3.5).
-        if agent_hooks::claim_first_run(
-            &mut self.agent_hooks_card_raised,
-            &start,
-            roost_agent_install::Guard::from_env(),
-        ) {
-            // Logged on the main thread, inside the call that claimed
-            // the latch: `app.set_window_focus` runs this whole function
-            // before it answers, so a client that has its reply knows
-            // the decision has been made — which is what lets the E2E
-            // assert "once per process" without racing the status walk
-            // this starts.
-            tracing::info!("agent-hooks consent card requested (first run)");
-            agent_hooks::spawn_survey(
-                agent_hooks_dialog::CardMode::FirstRun,
-                self.claim_agent_hooks_survey(),
-                self.agent_switches(),
-                &self.runtime_handle,
-                &self.feed_tx,
-            );
-        }
         let check = match self.window_frame.take_check() {
             Some(check) => UiTask::CheckWindowFrame { id, check },
             None => UiTask::None,
@@ -4516,42 +4476,11 @@ impl App {
         opened.task.then(check)
     }
 
-    /// The startup ensure came back. The toast names the agents the
-    /// record says have never been announced — a refresh on upgrade is
-    /// silent because those are already noticed — and `mark_noticed`
-    /// follows the toast, never precedes it. It also names every agent
-    /// the run left unwired, on each launch until that is fixed.
-    ///
-    /// The toast is *held*, not shown: it goes up at the end of the
-    /// drain (see [`Self::show_agent_hooks_toast`]) so a PTY error in
-    /// the same batch cannot replace it before any frame has rendered
-    /// it, which would consume `noticed` for a line nobody read.
-    fn agent_hooks_ensured(&mut self, result: agent_hooks::AgentHooksEnsured) {
-        for problem in &result.problems {
-            tracing::warn!(
-                agent = problem.agent.map(roost_agent::Agent::source),
-                error = %problem.detail,
-                "agent hooks"
-            );
-        }
-        // One line per launch, whether or not there is anything to say —
-        // it is what a support reader (and the E2E) has to tell "the
-        // ensure ran and found nothing to announce" from "the ensure
-        // never ran".
-        tracing::info!(
-            unannounced = result.unnoticed.len(),
-            problems = result.problems.len(),
-            "agent hooks startup ensure finished"
-        );
-        let Some(toast) = agent_hooks::toast(result.unnoticed, &result.problems) else {
-            return;
-        };
-        self.pending_agent_hooks_toast = Some(toast.after(self.pending_agent_hooks_toast.take()));
-    }
-
-    /// The startup retire came back. Its one-time sentence joins the
-    /// held agent-hooks toast, so one banner says both and neither
-    /// replaces the other before a frame has drawn it.
+    /// The startup retire came back. Its one-time sentence and the
+    /// policy line are held to the end of the drain (see
+    /// [`Self::show_agent_hooks_toast`]) so a PTY error in the same batch
+    /// cannot replace them before any frame has rendered them, which
+    /// would spend `noticed` on a line nobody read.
     fn agent_retired(&mut self, result: agent_hooks::AgentRetired) {
         for problem in &result.problems {
             tracing::warn!(
@@ -4584,118 +4513,10 @@ impl App {
         }
     }
 
-    /// Ask a host that has just connected to raise its agent hooks to at
-    /// least this client's own allow-list (plan 046 §3.4, plan 064
-    /// §3.3).
-    ///
-    /// The config is read here, on every connect, rather than captured
-    /// when the connection was opened: a reconnect after the user edited
-    /// `agent-hooks` has to carry the new answer, and this is the only
-    /// place that runs on both the first connect and every retry.
-    ///
-    /// `None` — `agent-hooks` is `off`, unconfigured, or an empty
-    /// allow-list — sends nothing: the wire can only ever raise a host
-    /// now, and none of those three states has an allow-list to raise it
-    /// with.
-    fn wire_host_agent_hooks(&mut self, host: &str) {
-        // Re-read, not `self.config`: plan 064 §3.4. Another writer —
-        // a remote client raising this machine, or `roostctl agent set
-        // --local` — may have moved the key since launch, and a raise
-        // the host cannot lower is the wrong thing to be stale about.
-        let hooks = agent_hooks::hooks_on_disk(&self.config.agent_hooks);
-        self.config.agent_hooks = hooks;
-        let Some(agents) = agent_hooks::remote_request(&self.config) else {
-            return;
-        };
-        self.hosts
-            .wire_agent_hooks(host, &agents, &agent_hooks::client_label());
-    }
-
-    /// A host answered `session.set_agent_hooks`.
-    ///
-    /// The toast is the local one with `on <host>: ` in front of it, and
-    /// it is at most once per agent per *host*: the session flips its own
-    /// record's `noticed` for whatever it reports as wired, so a second
-    /// client — or this one after a reconnect — hears nothing.
-    ///
-    /// Nothing here is fatal. A session that predates the op, a `$HOME`
-    /// the daemon could not read, a codex file it refused to parse: each
-    /// is a log line, and the attachment the user actually asked for is
-    /// untouched.
-    fn host_agent_hooks_set(&mut self, reply: agent_hooks::HostAgentHooks) {
-        let result = match reply.outcome {
-            Ok(result) => result,
-            Err(error) => {
-                // The connection task already said its one line for an
-                // `unknown-op`, so this level would be a second copy of
-                // it on every reconnect.
-                if matches!(
-                    error,
-                    crate::host_conn::HostOpError::Rejected {
-                        code: roost_ipc::client::ServerCode::UnknownOp,
-                        ..
-                    }
-                ) {
-                    tracing::debug!(host = %reply.label, %error, "agent hooks");
-                } else {
-                    tracing::warn!(host = %reply.label, %error, "could not set a host's agent hooks");
-                }
-                return;
-            }
-        };
-        for failure in &result.errors {
-            tracing::warn!(
-                host = %reply.label,
-                agent = %failure.agent,
-                error = %failure.error,
-                "agent hooks"
-            );
-        }
-        tracing::info!(
-            host = %reply.label,
-            unannounced = result.wired.len(),
-            refreshed = result.refreshed.len(),
-            removed = result.removed.len(),
-            errors = result.errors.len(),
-            "a host set its agent hooks"
-        );
-        let (agents, unknown) = agent_hooks::split_known(&result.wired);
-        // A name this client cannot parse is a *newer host* wiring an
-        // agent this Roost predates. The host has already spent the
-        // record's `noticed` flag on it, so it will never be reported
-        // again — dropping it silently would lose the only announcement
-        // that Roost edited that machine's dotfiles.
-        if !unknown.is_empty() {
-            tracing::warn!(
-                host = %reply.label,
-                agents = unknown.join(", "),
-                "a host wired an agent this Roost does not know; it will not be reported again"
-            );
-        }
-        let Some(toast) = agent_hooks::wired_toast(&agents, Some(&reply.label)) else {
-            return;
-        };
-        // Shown straight away rather than held to the end of the drain
-        // like the local one: there is no `noticed` flag on this side to
-        // spend, so a line that gets replaced costs nothing but itself.
-        tracing::info!(host = %reply.label, toast, "host agent hooks toast shown");
-        self.set_agent_notice(toast, Severity::Info);
-    }
-
-    /// `agent.set_hooks` — the consent dialog's Apply and `roostctl
-    /// agent set`, as one op (plan 064 §3.4).
-    ///
-    /// The order is the plan's, and only the first two steps happen
-    /// here: refuse a request this machine must not act on, then put the
-    /// raise on every connected host's queue while this thread still
-    /// holds the connection set. The install itself — a key write and up
-    /// to five dotfile rewrites under an advisory lock — and the waiting
-    /// go to the runtime, and the reply is answered from there.
-    ///
-    /// **The harness fence is checked here, before anything is sent.**
-    /// [`roost_agent_install::set_hooks`] checks it too, but only after
-    /// this op would already have raised every host; the fence covers
-    /// the *key*, so it has to be the first thing that can refuse.
+    /// `agent.set_hooks` — the card's Apply and `roostctl agent set`, as
+    /// one op (plan 064 §3.4). This refuses a request this machine must
+    /// not act on; the key writes, under an advisory lock, go to the
+    /// runtime, and the reply is answered from there.
     fn agent_set_hooks_op(
         &mut self,
         agents: &AgentSetHooksAgents,
@@ -4708,17 +4529,16 @@ impl App {
                 return;
             }
         };
-        // Answered before the harness fence and before any host is
-        // chosen: a list naming only agents this build cannot wire has
-        // nothing to write, so there is no dotfile for the fence to
-        // protect and no local answer to propagate.
+        // Answered before the harness fence: a list naming only agents
+        // this build does not connect has nothing to write, so there is
+        // no key for the fence to protect.
         let Some(mode) = request.mode else {
             let _ = reply.send(Ok(AgentSetHooksResult {
                 config_path: config::config_path()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default(),
                 local: AgentHooksOutcome {
-                    skipped: AgentHooksSkipped::unknown(&request.unknown),
+                    skipped: request.skipped,
                     ..AgentHooksOutcome::default()
                 },
                 hosts: Vec::new(),
@@ -4734,26 +4554,6 @@ impl App {
             return;
         }
 
-        // `off` reaches no host at all: only an allow-list has anything
-        // to raise one with (see `agent_hooks::raise_list`). The hosts
-        // are *chosen* here, on the main thread, because the registry is
-        // main-thread state; nothing is sent until the local install
-        // below has come back clean.
-        let raise_names = agent_hooks::raise_list(&mode);
-        let raises: Vec<crate::host_conn::HostRaise> = match &raise_names {
-            None => Vec::new(),
-            Some(_) => {
-                // Saved-registry order, which is what `host.list` and the
-                // sidebar show — the stable order the reply promises.
-                self.workspace
-                    .hosts()
-                    .iter()
-                    .filter_map(|host| self.hosts.raise_agent_hooks(&host.id))
-                    .collect()
-            }
-        };
-        let client = agent_hooks::client_label();
-
         // The ticket is taken **here**, on the main thread, at receipt —
         // see `AgentHooksApply` for why the order cannot be left to the
         // runtime.
@@ -4763,80 +4563,43 @@ impl App {
         self.agent_hooks_worker.send(agent_hooks::AgentHooksApply {
             ticket,
             mode,
-            unknown: request.unknown,
+            skipped: request.skipped,
             guard,
-            raise_names,
-            raises,
-            client,
             reply,
         });
     }
 
-    /// `agent.set_hooks` finished writing this machine's files.
-    ///
-    /// Two things only the main thread can do: bring the running UI's
-    /// `agent-hooks` value in line with the key on disk — every connect
-    /// after this one reads it — and say once what was wired.
+    /// `agent.set_hooks` finished writing this machine's agent keys:
+    /// bring the running UI's copy in line with the file.
     fn agent_hooks_applied(&mut self, done: agent_hooks::AgentHooksSet) {
-        for failure in &done.outcome.errors {
-            tracing::warn!(agent = %failure.agent, error = %failure.error, "agent hooks");
-        }
         let key = done
             .key
             .to_config_value()
             .unwrap_or_else(|| "ask".to_string());
-        // The key is taken **whatever the ticket says**, and whether or
-        // not the run failed after it (#491). This message exists only
-        // for an apply that got past `set_hooks`' first step, which
-        // writes the key and fails the whole run if it cannot — so the
-        // file holds `done.key`, and the running UI's copy has to say the
-        // same or every later fallback read answers with something that
-        // is not on disk. Dropping a superseded one because "the newer
-        // apply already wrote the file" assumes the newer apply *lands*;
-        // it may yet refuse without writing anything (a `config.lock` it
-        // never gets), and then the newest thing on disk is this one.
-        // Ordering is safe to lean on: one worker drains the queue and
-        // one FIFO feed carries the answers, so results arrive in ticket
-        // order and the last key taken is the last key written.
+        // The keys are taken **whatever the ticket says**, and whether or
+        // not the run failed after its first write (#491): this message
+        // exists only for an apply that wrote `agent-integration`, so the
+        // running UI's copy has to say the same or every later fallback
+        // read answers with something that is not on disk. One worker
+        // drains the queue and one FIFO feed carries the answers, so
+        // results arrive in ticket order and the last key taken is the
+        // last key written.
         self.config.agent_hooks = done.key;
         self.config.agent_integration = done.integration;
-        if let Some(error) = done.error {
+        match done.error {
             // Its caller was already answered with this error; the log
-            // is for a dialog nobody was watching. Nothing was wired, so
-            // there is no receipt.
-            tracing::warn!(
+            // is for a card nobody was watching.
+            Some(error) => tracing::warn!(
                 ticket = done.ticket,
                 key,
                 %error,
-                "agent.set_hooks failed after writing the key"
-            );
-            return;
+                "agent.set_hooks failed after writing agent-integration"
+            ),
+            None => tracing::info!(ticket = done.ticket, key, "agent.set_hooks applied"),
         }
-        tracing::info!(
-            ticket = done.ticket,
-            key,
-            unannounced = done.unnoticed.len(),
-            errors = done.outcome.errors.len(),
-            "agent.set_hooks applied"
-        );
-        // The receipt is the opposite rule (#490): it answers the user's
-        // latest gesture, so a choice they have already replaced says
-        // nothing. The `agent_hooks_surveyed` rule, for the same reason.
-        // Failures above are still logged: they happened.
-        if done.ticket != self.agent_hooks_applies {
-            return;
-        }
-        let Some(toast) = agent_hooks::toast(done.unnoticed, &[]) else {
-            return;
-        };
-        // Shown straight away rather than held like the startup toast:
-        // this one answers a gesture the user just made, so a line that
-        // lands behind another of this drain's `set_status` calls would
-        // be a receipt for something they can no longer see.
-        self.show_hooks_toast(toast);
     }
 
-    // ── the agent-hooks consent card (plan 064 §3.5) ────────────────
+    // ── the Agent Integration card (plan 064 §3.5) ──────────────────
 
     /// `Agent Integration…` — the palette row and the (default-unbound)
     /// `agent_hooks` action.
@@ -4846,7 +4609,6 @@ impl App {
     /// writer, and the card's whole job is to show what is true now.
     pub(crate) fn open_agent_hooks_preferences(&mut self) {
         agent_hooks::spawn_survey(
-            agent_hooks_dialog::CardMode::Preferences,
             self.claim_agent_hooks_survey(),
             self.agent_switches(),
             &self.runtime_handle,
@@ -4874,61 +4636,30 @@ impl App {
     /// A status walk came back: raise the card, or decline to.
     fn agent_hooks_surveyed(&mut self, survey: agent_hooks::AgentHooksSurvey) {
         // Superseded: a newer survey was started while this one walked
-        // five agents' files. Acting on it would replace the card the
-        // user is looking at — with their toggles on it.
+        // the agents' files. Acting on it would replace the card the user
+        // is looking at — with their toggles on it.
         if self.agent_hooks_survey != Some(survey.id) {
             return;
         }
         self.agent_hooks_survey = None;
-        let found = match survey.result {
-            Ok(found) => found,
+        let draft = match survey.result {
+            Ok(draft) => draft,
             Err(error) => {
-                tracing::warn!(%error, mode = survey.mode.wire_name(), "agent hooks");
-                // A card the user asked for owes them a sentence; a
-                // first-run probe nobody asked for does not.
-                if survey.mode == agent_hooks_dialog::CardMode::Preferences {
-                    self.set_status(error);
-                }
+                tracing::warn!(%error, "agent hooks");
+                self.set_status(error);
                 return;
             }
         };
-        match agent_hooks_dialog::survey_verdict(
-            survey.mode,
-            found.draft.asks(),
-            found.answered,
-            self.host_dialog.is_some(),
-        ) {
-            agent_hooks_dialog::SurveyVerdict::NothingToAsk => {
-                tracing::info!(
-                    "no agent here needs a file opt-in; not asking about agent integration"
-                );
-            }
-            agent_hooks_dialog::SurveyVerdict::AlreadyAnswered => {
-                tracing::info!("agent-hooks was answered while this launch asked; no card");
-                self.config.agent_hooks = found.switches.legacy;
-                self.config.agent_integration = found.switches.integration;
-            }
-            agent_hooks_dialog::SurveyVerdict::ScreenTaken => {
-                tracing::info!("another dialog is open; not raising the agent-hooks card");
-                // The latch goes back: it exists to stop Alt-Tab asking
-                // twice, not to spend the one ask on a moment the card
-                // could not be shown. Without this the user closes the
-                // other dialog and is never asked again this process —
-                // which for a consent prompt is the whole feature lost.
-                if survey.mode == agent_hooks_dialog::CardMode::FirstRun {
-                    self.agent_hooks_card_raised = false;
-                }
-            }
-            agent_hooks_dialog::SurveyVerdict::Raise => {
-                self.open_host_dialog(host_dialog::HostDialog::AgentHooks(found.draft));
-            }
+        if self.host_dialog.is_some() {
+            tracing::info!("another dialog is open; not raising the agent-hooks card");
+            return;
         }
+        self.open_host_dialog(host_dialog::HostDialog::AgentHooks(draft));
     }
 
     /// The agent-hooks card's whole keyboard: Tab steps the ring, Space
     /// acts on whatever it is on, Enter is the primary action and Esc is
-    /// the dismiss (which on the first-run card is "Decide later", and
-    /// writes nothing).
+    /// the dismiss, which writes nothing.
     ///
     /// `is_enter` rides in rather than being re-derived because the
     /// rename-completion latch is cleared by its own key's *release*:
@@ -4999,8 +4730,8 @@ impl App {
     /// The card is one more caller of the op every other surface uses,
     /// which is what keeps "the dialog wrote the key" and "`roostctl
     /// agent set` wrote the key" the same act. It holds the op's reply
-    /// itself because it *is* the caller: the receipt toast arrives on
-    /// the feed either way, and a refusal has nowhere else to be said.
+    /// itself because it *is* the caller: a refusal has nowhere else to
+    /// be said.
     fn agent_hooks_confirmed(&mut self) -> UiTask {
         let Some(host_dialog::HostDialog::AgentHooks(draft)) = self.host_dialog.take() else {
             return UiTask::None;
@@ -5020,32 +4751,18 @@ impl App {
         UiTask::None
     }
 
-    /// Put the held agent-hooks toast on the banner, last in its drain.
+    /// Put the held agent toast on the banner, last in its drain, then
+    /// let `mark_noticed` make it permanent — the order `agent_hooks`'s
+    /// own header pins.
     ///
     /// Called from the tail of `service_engine`, after every other
-    /// `set_status` that batch can reach — the mechanism that makes
-    /// "shown" true before `mark_noticed` makes it permanent.
+    /// `set_status` that batch can reach. The log lines are deliberate:
+    /// `app.notice_dump` reads the toast only while it is up, and the log
+    /// is where an E2E reads it back after it expired.
     pub(super) fn show_agent_hooks_toast(&mut self) {
         let Some(toast) = self.pending_agent_hooks_toast.take() else {
             return;
         };
-        self.show_hooks_toast(toast);
-    }
-
-    /// Say what Roost wired and what it could not, then let
-    /// `mark_noticed` make the announcement permanent — the order
-    /// `agent_hooks`'s own header pins.
-    ///
-    /// The log lines are deliberate: `app.notice_dump` reads the toast
-    /// only while it is up, and the log is where an E2E reads it back
-    /// after it expired.
-    fn show_hooks_toast(&mut self, toast: agent_hooks::AgentHooksToast) {
-        if let Some(announcement) = &toast.announcement {
-            tracing::info!(toast = announcement.as_str(), "agent hooks toast shown");
-        }
-        if let Some(problem) = &toast.problem {
-            tracing::info!(toast = problem.as_str(), "agent hooks problem toast shown");
-        }
         if let Some(retire) = &toast.retire {
             tracing::info!(toast = retire.as_str(), "agent retire toast shown");
         }
@@ -5053,8 +4770,7 @@ impl App {
             tracing::info!(toast = policy, "agent policy toast shown");
             agent_hooks::spawn_mark_policy_noticed(&self.runtime_handle);
         }
-        self.set_agent_notice(toast.text(), toast.severity());
-        agent_hooks::spawn_mark_noticed(&self.runtime_handle, toast.noticed);
+        self.set_agent_notice(toast.text(), Severity::Info);
         agent_hooks::spawn_mark_retired(&self.runtime_handle, toast.retired);
     }
 
@@ -11020,7 +10736,7 @@ fn dialog_shape(dialog: &host_dialog::HostDialog) -> roost_ipc::messages::AppDia
     // question, and which no title or body could carry.
     let (mode, rows) = match dialog {
         host_dialog::HostDialog::AgentHooks(draft) => (
-            Some(draft.mode().wire_name().to_string()),
+            Some(agent_hooks_dialog::WIRE_MODE.to_string()),
             draft
                 .rows()
                 .iter()
@@ -11030,7 +10746,7 @@ fn dialog_shape(dialog: &host_dialog::HostDialog) -> roost_ipc::messages::AppDia
                     found: row.found,
                     delivery: Some(row.delivery.as_str().to_string()),
                     status: row.status.clone(),
-                    files: row.files.clone(),
+                    files: Vec::new(),
                 })
                 .collect(),
         ),
@@ -15662,12 +15378,10 @@ mod tests {
     ///
     /// The dump is the harness's only view of a card, and the rows ARE
     /// this card's question: a dump that lost them would leave the E2E
-    /// able to press Continue and unable to say what it recorded.
+    /// able to press Apply and unable to say what it recorded.
     #[test]
     fn the_agent_hooks_card_dumps_its_mode_and_every_switch() {
-        let home = roost_agent_install::Home::rooted("/home/u");
-        let statuses: Vec<roost_agent_install::Status> = roost_agent_install::ALL_AGENTS
-            .into_iter()
+        let statuses: Vec<roost_agent_install::Status> = roost_agent_install::every_agent()
             .map(|agent| roost_agent_install::Status {
                 agent,
                 present: agent != roost_agent::Agent::Grok,
@@ -15676,50 +15390,23 @@ mod tests {
                 up_to_date: false,
                 noticed: false,
                 allowed: false,
-                files: roost_agent_install::owned_files(&home, agent),
+                files: Vec::new(),
                 skipped: None,
                 warnings: Vec::new(),
-                on: roost_ui_model::config::agent_default_on(agent),
+                on: true,
                 retired: None,
                 came_back: false,
             })
             .collect();
-        let first_run = dialog_shape(&host_dialog::HostDialog::AgentHooks(
-            agent_hooks_dialog::AgentHooksDraft::new(
-                agent_hooks_dialog::CardMode::FirstRun,
-                &statuses,
-                false,
-            ),
+        let card = dialog_shape(&host_dialog::HostDialog::AgentHooks(
+            agent_hooks_dialog::AgentHooksDraft::new(&statuses, false),
         ));
-        assert_eq!(first_run.dialog.as_deref(), Some("agent_hooks"));
-        assert_eq!(first_run.mode.as_deref(), Some("first_run"));
-        assert_eq!(first_run.host, None);
-        assert_eq!(first_run.title, "Agent integration");
-        assert!(
-            first_run
-                .body
-                .contains("Claude Code, Codex and OpenCode are already connected"),
-            "only installed agents are named: {first_run:?}"
-        );
-        assert_eq!(first_run.rows.len(), 1, "{first_run:?}");
-        let cursor = &first_run.rows[0];
+        assert_eq!(card.dialog.as_deref(), Some("agent_hooks"));
+        assert_eq!(card.mode.as_deref(), Some("preferences"));
+        assert_eq!(card.host, None);
+        assert_eq!(card.title, "Agent integration");
         assert_eq!(
-            (cursor.agent.as_str(), cursor.on, cursor.delivery.as_deref()),
-            ("cursor", false, Some("file"))
-        );
-        assert_eq!(cursor.status, None);
-        assert_eq!(first_run.buttons, vec!["Decide later", "Continue"]);
-
-        let preferences = dialog_shape(&host_dialog::HostDialog::AgentHooks(
-            agent_hooks_dialog::AgentHooksDraft::new(
-                agent_hooks_dialog::CardMode::Preferences,
-                &statuses,
-                false,
-            ),
-        ));
-        assert_eq!(
-            preferences
-                .rows
+            card.rows
                 .iter()
                 .map(|row| (row.agent.as_str(), row.delivery.as_deref().unwrap()))
                 .collect::<Vec<_>>(),
@@ -15727,14 +15414,16 @@ mod tests {
                 ("claude", "env"),
                 ("codex", "7501"),
                 ("grok", "7501"),
-                ("cursor", "file"),
                 ("opencode", "env"),
-            ]
+            ],
+            "a retired agent has no row"
         );
         assert_eq!(
-            preferences.rows[0].status.as_deref(),
+            card.rows[0].status.as_deref(),
             Some("Connected · nothing written")
         );
-        assert_eq!(preferences.buttons, vec!["Cancel", "Apply"]);
+        assert_eq!(card.rows[2].status.as_deref(), Some("not found"));
+        assert!(card.rows.iter().all(|row| row.files.is_empty()));
+        assert_eq!(card.buttons, vec!["Cancel", "Apply"]);
     }
 }

@@ -2282,13 +2282,17 @@ def test_reordering_a_hosts_projects_routes_to_the_session_and_the_mirror_follow
 
 
 # ---------------------------------------------------------------------------
-# 13. Plan 064 §3.3 — `session.set_agent_hooks`: a client RAISES a host
+# 13. `session.set_agent_hooks` — kept on the wire, writes nothing (DL-38)
 #
-# THIS SECTION WRITES AGENT CONFIG FILES, and since plan 064 it writes
-# the host's `config.conf` too. Everything above it drives terminals;
-# this one drives an install engine, and a bug in it would otherwise land
-# in the developer's own `~/.claude/settings.json`. The fences are
-# `test_agent_hooks.py`'s, applied to the *session* side:
+# A client used to RAISE a host's `agent-hooks` through this op, and the
+# host wired files to match. Since DL-38 no agent is connected by a file,
+# so the op answers every agent it knows "no file needed", touches neither
+# the host's `config.conf` nor any agent file, and no client sends it any
+# more. It stays served so an older client's connect still gets an answer.
+#
+# The jail fences are `test_agent_hooks.py`'s, applied to the *session*
+# side, and they still matter: the session's own startup retire writes
+# `config.conf` and can rewrite an agent file.
 #
 #   1. `SessionEnv.jail_agents()` puts `HOME`, `XDG_CONFIG_HOME`,
 #      `ROOST_CONFIG` and all five agent-directory variables inside the
@@ -2297,27 +2301,6 @@ def test_reordering_a_hosts_projects_routes_to_the_session_and_the_mirror_follow
 #   2. `roost-agent-install` refuses to run under `ROOST_TEST_MODE=1`
 #      unless `ROOST_AGENT_HOOKS_FORCE=1` is set. Only the helper below
 #      sets it, and only for a session that is already jailed.
-#   3. The *client* here is the ordinary harness UI, whose `launcher.conf`
-#      says `agent-hooks = off`. That is not a limitation — it is the
-#      assertion: a client with nothing to raise must send nothing at all.
-#
-# The rule these cases pin: **every machine has one `agent-hooks` setting,
-# in its own `config.conf`, and a connecting client may only ever raise
-# it.** A host whose key says `off` is raised anyway — the contentious
-# half, pinned by its own case below — and the same-UID socket is the
-# consent boundary. Lowering a host is a local act on that box and holds
-# until a more permissive client connects again.
-#
-# What is NOT here:
-#
-# * The v5 → v6 refusal. A session that predates the reshape cannot be
-#   produced from this harness (there is no protocol-version knob on any
-#   fixture), and it does not need to be: protocol equality means such a
-#   session never reaches a live connection at all, which
-#   `host_conn::task`'s `Unsupported` doc states and
-#   `roost-ipc`'s `session_set_agent_hooks_rejects_the_pre_reshape_v5_wire_shape`
-#   pins on the type.
-# * The old-session tolerance path, retired with it.
 # ---------------------------------------------------------------------------
 
 
@@ -2551,133 +2534,45 @@ def start_jailed_session(env, *, agent_hooks=None, **overrides):
     """Jail `env`'s agent dotfiles and `config.conf`, start the daemon,
     and hand back the jail.
 
-    `agent_hooks` seeds the host's OWN key — the thing a raise unions
-    into. It defaults to absent, which is where a machine nobody has
-    consented on starts.
+    `agent_hooks` seeds the host's legacy key, which the session's retire
+    carries over at start. It defaults to absent, which is where a fresh
+    machine starts.
     """
     jail = env.jail_agents(agent_hooks=agent_hooks)
     start_session(env, ROOST_AGENT_HOOKS_FORCE="1", **overrides)
     return jail
 
 
-@pytest.fixture
-def jailed_host(roost, session_env):
-    """A running session whose agent dotfiles and `config.conf` are inside
-    its own root, saved as a host, not yet connected."""
-    require_test_mode(roost)
-    jail = start_jailed_session(session_env)
-    with saved_host(roost, session_env) as under_test:
-        yield under_test, jail
-
-
-def wired_agents(jail) -> set:
-    """Which agents the host's state record currently claims."""
-    try:
-        return set(jail.read_record())
-    except FileNotFoundError:
-        return set()
-
-
 def raise_hooks(client: Roost, agents: list, by: str = "roosttest") -> dict:
     return client.call("session.set_agent_hooks", {"agents": agents, "client": by})
 
 
-def assert_inside_the_jail(jail, agent: str) -> None:
-    """Every file the record says Roost wrote for `agent` exists and is
-    inside this jail — the assertion the whole section exists for."""
-    for path in jail.owned_files(agent):
-        assert path.is_relative_to(jail.root), f"{agent} wrote outside the jail: {path}"
-        assert path.exists(), f"{agent}: {path} was recorded but not written"
-
-
-def test_a_client_raises_a_hosts_key_and_a_second_client_widens_it(jailed_host):
-    """The remote half of plan 064: a connecting client's allow-list is
-    unioned into the host's own agent switches, and what the union
-    allows is wired — by file only for Cursor, the one agent still
-    delivered that way, and the only one a raise records.
-
-    Two scripted clients, deliberately. The op's reply is readable only
-    from a scripted client — no IPC op on the UI side reports what a host
-    answered — and the second one asking for a *different* agent is the
-    additive half of the rule: a raise never removes, so the first
-    client's grant is still standing afterwards.
-    """
-    host, jail = jailed_host
-    cursor_hooks = jail.agent_dirs["cursor"] / "hooks.json"
-    claude_settings = jail.agent_dirs["claude"] / "settings.json"
-    assert not jail.record.exists(), "the session wired something before a client asked"
-    assert jail.read_key() is None, "the fixture consented on the host's behalf"
-
-    with host.client() as first:
-        reply = raise_hooks(first, ["cursor"])
-
-    assert reply["wired"] == ["cursor"], reply
-    assert reply["errors"] == [], reply
-    assert reply["removed"] == [], reply
-    skipped = {row["agent"]: row["reason"] for row in reply["skipped"]}
-    assert skipped.get("claude") == "not allowed", reply
-
-    # The files and the keys, not just the reply. Cursor lands in
-    # `agent-integration` too, or the host's next start would narrow the
-    # shadow back to `off` and retire the file this raise just wrote.
-    assert jail.read_key() == "cursor"
-    assert jail.read_integration() == "cursor"
-    assert set(jail.read_record()) == {"cursor"}
-    assert jail.read_record()["cursor"]["by"] == "roosttest"
-    assert_inside_the_jail(jail, "cursor")
-    assert "ROOST_AGENT_HOOK" in cursor_hooks.read_text()
-
-    # A client that names Claude writes nothing at all: Claude takes
-    # Roost's hooks from the tab environment, and is already on on a host
-    # nobody answered.
-    with host.client() as second:
-        widened = raise_hooks(second, ["claude"], by="another-box")
-
-    assert widened["wired"] == [], widened
-    assert widened["removed"] == [], widened
-    skipped = {row["agent"]: row["reason"] for row in widened["skipped"]}
-    assert skipped.get("claude") == "no file needed", widened
-    assert jail.read_key() == "cursor", "a raise of an env agent wrote the shadow"
-    assert jail.read_integration() == "cursor", "a raise of an env agent answered for the host"
-    assert wired_agents(jail) == {"cursor"}
-    assert "ROOST_AGENT_HOOK" in cursor_hooks.read_text(), (
-        "the second client's raise took the first client's grant back out"
-    )
-    assert not claude_settings.exists() or "ROOST_AGENT_HOOK" not in claude_settings.read_text()
-
-
-def test_a_host_whose_key_says_off_is_raised_anyway(session_env):
-    """The contentious half of §3.3, stated as a test: `off` on a host is
-    not a veto over a connecting client.
-
-    A host has no screen to ask on, so the client in front of the user is
-    the only authority there is, and the same-UID socket is the consent
-    boundary. `off`, unanswered and a narrower list are one case here.
-    Lowering a host for good is a local act on that box — and it holds
-    only until a more permissive client connects again, which is exactly
-    what this case does.
-    """
-    jail = start_jailed_session(session_env, agent_hooks="off")
-    assert jail.read_key() == "off"
+def test_session_set_agent_hooks_answers_and_writes_nothing(session_env):
+    """What an older client's connect still sends: every agent the host
+    knows comes back `no file needed`, a name it does not know comes back
+    `unknown`, and neither the host's keys nor any agent file moves."""
+    jail = start_jailed_session(session_env)
 
     with session_env.client() as scripted:
-        reply = raise_hooks(scripted, ["cursor"])
+        reply = raise_hooks(scripted, ["claude", "codex", "cursor", "gemini"])
 
-    assert reply["wired"] == ["cursor"], reply
-    assert reply["removed"] == [], reply
-    assert jail.read_key() == "cursor"
-    assert wired_agents(jail) == {"cursor"}
-    assert "ROOST_AGENT_HOOK" in (jail.agent_dirs["cursor"] / "hooks.json").read_text()
+    assert reply["wired"] == [] and reply["removed"] == [], reply
+    assert reply["refreshed"] == [] and reply["errors"] == [], reply
+    assert reply["skipped"] == [
+        {"agent": "claude", "reason": "no file needed"},
+        {"agent": "codex", "reason": "no file needed"},
+        {"agent": "cursor", "reason": "no file needed"},
+        {"agent": "gemini", "reason": "unknown"},
+    ], reply
+    assert jail.read_key() is None, "the op wrote the host's agent-hooks"
+    assert jail.read_integration() is None, "the op wrote the host's agent-integration"
+    jail.assert_no_agent_file()
 
 
 def test_an_empty_agent_list_is_refused(session_env):
-    """`invalid-param`, before anything is written.
-
-    A client with nothing to raise does not send the op at all, so an
-    empty list is a bug the host has to say out loud; a blank element is
-    the same bug in a different spelling. A *name* the host does not know
-    is not in this group — see the two tests below.
-    """
+    """`invalid-param`, before anything is written: an empty list or a
+    blank element is a bug in the client, said out loud. A *name* the
+    host does not know is skipped instead — see the case above."""
     jail = start_jailed_session(session_env)
 
     with session_env.client() as scripted:
@@ -2686,87 +2581,36 @@ def test_an_empty_agent_list_is_refused(session_env):
             assert refusal.code == "invalid-param", (agents, refusal)
 
     assert jail.read_key() is None, "a refused raise wrote the key"
-    assert not jail.record.exists(), "a refused raise wired something"
-    assert not (jail.agent_dirs["claude"] / "settings.json").exists()
+    jail.assert_no_agent_file()
 
 
-def test_a_name_the_host_does_not_know_is_skipped_not_refused(session_env):
-    """Plan 065 §3.1, the wire half: a name this host has no adapter for
-    comes back as `skipped/unknown` and the rest of the list is wired.
-
-    Protocol equality pins one wire *generation*, not one agent set — a
-    newer Roost can ship an adapter inside it — so refusing the whole
-    raise is what kept a newly supported agent switched off forever. The
-    unknown-only arm is the one that has to answer `ok`: there is nothing
-    for this host to write, and an error there is a client that can never
-    grow past it.
-    """
-    jail = start_jailed_session(session_env)
-
-    with session_env.client() as scripted:
-        mixed = raise_hooks(scripted, ["cursor", "gemini"])
-        assert mixed["wired"] == ["cursor"], mixed
-        assert {"agent": "gemini", "reason": "unknown"} in mixed["skipped"], mixed
-        assert jail.read_key() == "cursor"
-        assert wired_agents(jail) == {"cursor"}
-
-        alone = raise_hooks(scripted, ["gemini", "amp"])
-
-    assert alone["wired"] == [], alone
-    assert alone["errors"] == [], alone
-    assert alone["skipped"] == [
-        {"agent": "gemini", "reason": "unknown"},
-        {"agent": "amp", "reason": "unknown"},
-    ], alone
-    # Written by the `cursor` raise above and by nothing since: an
-    # unknown-only list must not so much as touch the key.
-    assert jail.read_key() == "cursor"
-    assert wired_agents(jail) == {"cursor"}
-
-
-def test_a_raise_keeps_a_name_this_host_cannot_wire(session_env):
-    """The data-loss half of plan 065 §3.1, end to end.
-
-    The raise is a read-modify-write of the host's `agent-hooks`, so a
-    token the host's own parser could not resolve has to survive it —
-    otherwise the older of two Roosts erases the newer one's answer on
-    every connect, and it does so silently.
-    """
+def test_a_sessions_retire_keeps_a_name_it_cannot_connect(session_env):
+    """The session's own startup retire carries a legacy `agent-hooks`
+    over to `agent-integration`, and a token this host's parser cannot
+    resolve survives it — otherwise the older of two Roosts sharing a
+    `config.conf` erases the newer one's answer, silently."""
     jail = start_jailed_session(session_env, agent_hooks="claude, gemini")
-    # The session's own retire carries the answer, unknown name and all,
-    # into `agent-integration` at start; wait for it so the raise below
-    # reads the key it leaves rather than racing it.
     sessionlib.wait_until(
         lambda: config_value(jail.config, "agent-integration") is not None,
         5.0,
         "the session's retire to carry the answer over",
     )
-
-    with session_env.client() as scripted:
-        raised = raise_hooks(scripted, ["cursor"])
-
-    assert raised["wired"] == ["cursor"], raised
     assert "gemini" in config_value(jail.config, "agent-integration"), (
-        "the host dropped a name it cannot wire"
+        "the host dropped a name it cannot connect"
     )
+    assert jail.read_key() == "off"
 
 
-def test_a_client_with_nothing_to_raise_sends_no_agent_hooks_frame(roost, session_env):
-    """A client whose own `agent-hooks` is `off` (or unanswered) sends the
-    op **not at all** — asserted on the wire, through a relay standing
-    between the two processes.
+def test_a_client_sends_no_agent_hooks_frame(roost, session_env):
+    """A connecting client sends `session.set_agent_hooks` **not at all**
+    — asserted on the wire, through a relay standing between the two
+    processes.
 
-    The wire is the only honest place for this. The ops a UI queues toward
-    a host are per-connection state inside it and no IPC op reports them,
-    so "the host's files are untouched" would pass just as well for a
-    frame the host *refused* — and, being an assertion that nothing
-    happened, it would pass if the reading were broken too. Hence the
-    positive control at the end: the same relay, the same assertion, a
-    raise that really is sent, and it is seen.
-
-    The harness UI reads `agent-hooks = off` out of `launcher.conf`, so
-    "off" here is the client's real configuration rather than something
-    this case arranges.
+    The wire is the only honest place for this: the op writes nothing on
+    the host any more, so the host's files could not tell a frame that was
+    sent from one that was not. Hence the positive control at the end:
+    the same relay, the same assertion, an op that really is sent, and it
+    is seen.
     """
     require_test_mode(roost)
     jail = start_jailed_session(session_env)
@@ -2791,17 +2635,15 @@ def test_a_client_with_nothing_to_raise_sends_no_agent_hooks_frame(roost, sessio
         )
         assert "session.identify" in sent, f"the relay saw no client traffic at all: {sent}"
         assert "session.set_agent_hooks" not in sent, sent
-        assert jail.read_key() is None
-        assert wired_agents(jail) == set()
+        jail.assert_no_agent_file()
 
         with relay.client() as control:
-            raise_hooks(control, ["cursor"], by="positive-control")
+            raise_hooks(control, ["claude"], by="positive-control")
         relay.wait_drained()
         assert "session.set_agent_hooks" in relay.ops(), (
             "the relay cannot see the op it was just sent, so it could not "
             "have seen the client send one either"
         )
-        assert jail.read_key() == "cursor"
 
 
 def test_a_session_resolves_the_config_the_ui_wrote_however_it_was_launched(session_env):
@@ -2810,196 +2652,94 @@ def test_a_session_resolves_the_config_the_ui_wrote_however_it_was_launched(sess
     A session spawned by the UI inherits the environment additively, so a
     `ROOST_CONFIG` override reaches it; a `roostctl session start` typed
     into another shell carries no such value and has to resolve the file
-    through `$HOME` instead. Both must land on the same key, or a raise
-    would write a file nobody reads.
+    through `$HOME` instead. Both must land on the same file, or the
+    session's retire would carry a key over in a file nobody reads.
 
-    The first launch writes the file at its start: its retire carries the
-    seeded `agent-hooks = claude` into `agent-integration` and narrows
-    `agent-hooks` to `off`, which leaves the seed nowhere but in that
-    carry-over. The second launch reading what the first one wrote is
-    what keeps this from passing on a technicality: Claude on and Codex
-    off beside the raised Cursor can only appear if the `$HOME`-resolved
-    session unioned into the override-resolved session's write.
+    The second launch is seeded with a fresh legacy key after the first
+    one's carry-over: only a `$HOME`-resolved session writing the
+    override's file can turn that key into `agent-integration`.
     """
     jail = start_jailed_session(session_env, agent_hooks="claude")
     assert session_env.env["ROOST_CONFIG"] == str(jail.config), (
         "the UI-spawn shape needs the override actually set"
     )
-    carried = "claude, -codex, -grok, -opencode"
     sessionlib.wait_until(
-        lambda: jail.read_integration() == carried and jail.read_key() == "off",
+        lambda: jail.read_integration() == "claude, -codex, -grok, -opencode"
+        and jail.read_key() == "off",
         5.0,
         "the override-resolved session's retire to carry the answer over",
     )
 
     session_env.stop_over_the_wire()
     session_env.wait_socket_gone()
+    jail.write_config(agent_hooks="codex")
     # What `roostctl session start` from an unrelated shell hands the
     # daemon: no override, so `$HOME` governs.
     session_env.env.pop("ROOST_CONFIG")
     start_session(session_env, ROOST_AGENT_HOOKS_FORCE="1")
 
-    with session_env.client() as started_by_hand:
-        raise_hooks(started_by_hand, ["cursor"])
-    assert jail.read_integration() == f"{carried}, cursor", (
-        "the two launch paths resolved different config files"
+    sessionlib.wait_until(
+        lambda: jail.read_integration() == "-claude, codex, -grok, -opencode",
+        5.0,
+        "the $HOME-resolved session's retire to carry the new key over",
     )
-    assert jail.read_key() == "cursor"
-    assert wired_agents(jail) == {"cursor"}
+    assert jail.read_key() == "off"
 
 
 # ---------------------------------------------------------------------------
-# 13b. Plan 064 §3.4 — `agent.set_hooks`: one machine's own key, and
-# every host it is connected to, in one call.
+# 13b. `agent.set_hooks` — this machine's switches, and no host's (DL-38)
 #
-# Section 13 above drives the *host* half from a scripted client. This
-# one drives the whole op from the client side, which means the CLIENT
-# writes agent files too — so the UI here is a second, fully jailed
-# instance (`test_agent_hooks.py`'s `jailed_ui`, the one launch in the
-# tree that lifts the install engine's test-mode refusal) rather than
-# the harness's own. Three jails, one per machine in the story.
+# The op used to set this machine's key *and* raise every connected host
+# in the same call. Each machine now keeps its own switches, so the reply's
+# `hosts` is always empty and nothing is sent. The UI here is a second,
+# fully jailed instance (`agent_jail.jailed_ui`), because the op really
+# writes this machine's `config.conf`.
 # ---------------------------------------------------------------------------
 
 
-def test_agent_set_hooks_answers_per_host_without_touching_the_local_half(
-    short_root
-):
-    """Plan 064 §7 W4: two connected hosts, one of which cannot write its
-    own config, and the reply carries one `result`, one `error`, and a
-    local outcome neither of them affected.
-
-    The broken host is broken **structurally** — its `.config/roost` is
-    made unwritable, so the install engine cannot even take its lock.
-    That is a whole-run failure, which is the shape that becomes an
-    `error` entry; a per-agent failure would have ridden back inside a
-    `result` instead, and the two must not be confused.
-
-    A raise is never fatal to the op that asked for it: the point of the
-    local assertions at the end is that this machine's own key and files
-    are exactly what a lone `set` would have left, with a broken host
-    beside it.
-    """
-
+def test_agent_set_hooks_sets_this_machine_and_reaches_no_host(short_root):
+    """A connected host keeps its own switches: `agent.set_hooks` writes
+    the local keys, answers an empty `hosts`, and leaves the host's
+    `config.conf` exactly as it was. A local write that fails is the
+    caller's error and nothing else."""
     ui_jail = Jail(short_root, agent_hooks=None)
     healthy = sessionlib.make_env()
-    broken = sessionlib.make_env()
-    broken_config_dir = None
     try:
         healthy_jail = start_jailed_session(healthy)
-        broken_jail = start_jailed_session(broken)
-        # After the launch, so the daemon still read its own config.
-        broken_config_dir = broken_jail.config.parent
-        broken_config_dir.chmod(0o500)
+        before = healthy_jail.config.read_text() if healthy_jail.config.exists() else None
 
         with jailed_ui(ui_jail) as (proc, log):
             wait_for_jailed_window(ui_jail, proc, log)
             with Roost(str(jailed_socket(ui_jail)), timeout=scaled_timeout(30)) as client:
-                saved = [
-                    client.call(
-                        "host.add",
-                        {"label": label, "target": str(env.socket)},
-                    )["host"]
-                    for label, env in (("good", healthy), ("bad", broken))
-                ]
-                for host in saved:
-                    client.call("host.connect", {"id": host["id"]})
-                for host in saved:
-                    wait_until(
-                        lambda h=host: host_status_row(client, h["id"])["state"]
-                        == "connected",
-                        60.0,
-                        f"host {host['label']} to connect",
-                    )
+                host = client.call(
+                    "host.add", {"label": "good", "target": str(healthy.socket)}
+                )["host"]
+                client.call("host.connect", {"id": host["id"]})
+                wait_until(
+                    lambda: host_status_row(client, host["id"])["state"] == "connected",
+                    60.0,
+                    "the host to connect",
+                )
 
-                # The ordering first, while the healthy host still has
-                # nothing a push could add to: a machine that cannot
-                # record the user's answer must not propagate it. With
-                # this UI's own config directory unwritable, the local
-                # write fails, and a push would have raised the host to
-                # Cursor inside this same call.
                 ui_config_dir = ui_jail.config.parent
                 ui_config_dir.chmod(0o500)
                 try:
-                    denied = refused(client.call, "agent.set_hooks", {"agents": ["cursor"]})
+                    denied = refused(client.call, "agent.set_hooks", {"agents": ["codex"]})
                 finally:
                     ui_config_dir.chmod(0o700)
                 assert denied.code == "internal", denied
-                assert healthy_jail.read_key() is None, (
-                    "a local write that failed still reached a host"
-                )
 
-                # A writer that is not this UI moves the key under it —
-                # `roostctl agent set --local`, or a remote client
-                # raising this machine. The connect-time send must read
-                # the file, not the snapshot it launched with (plan 064
-                # §3.4): the snapshot is unanswered and sends nothing, so
-                # Cursor on the host can only come from the re-read.
-                ui_jail.write_config(agent_hooks="cursor")
-                client.call("host.disconnect", {"id": saved[0]["id"]})
-                wait_until(
-                    lambda: host_status_row(client, saved[0]["id"])["state"] != "connected",
-                    60.0,
-                    "the healthy host to drop",
-                )
-                client.call("host.connect", {"id": saved[0]["id"]})
-                wait_until(
-                    lambda: host_status_row(client, saved[0]["id"])["state"] == "connected",
-                    60.0,
-                    "the healthy host to reconnect",
-                )
-                wait_until(
-                    lambda: healthy_jail.read_key() == "cursor",
-                    60.0,
-                    "the reconnect to raise the key written behind the UI's back",
-                )
-                ui_jail.write_config(agent_hooks=None)
-
-                # Cursor, the one agent Roost still connects by file, so
-                # the local half has a wiring to report.
-                reply = client.call("agent.set_hooks", {"agents": ["cursor"]})
-                # `off` reaches no host at all: the wire can only ever
-                # raise, and an off client has no allow-list to raise
-                # one with (plan 064 §3.3). An empty `hosts` is the
-                # assertion — a push that went out would appear here
-                # whether the host accepted it or refused it.
-                switched_off = client.call("agent.set_hooks", {"agents": "off"})
-
-            # Read after the UI is gone: a `mark_noticed` still in flight
-            # would otherwise race the record assertions below.
+                reply = client.call("agent.set_hooks", {"agents": ["claude", "codex"]})
 
         assert reply["config_path"] == str(ui_jail.config), reply
-        assert reply["local"]["wired"] == ["cursor"], reply
-        assert reply["local"]["errors"] == [], reply
-
-        # Stable connection order is the saved-registry order, so it is
-        # asserted against that rather than against the order the two
-        # hosts happened to answer in.
-        assert [entry["host"] for entry in reply["hosts"]] == ["good", "bad"], reply
-        good, bad = reply["hosts"]
-        # Empty: `wired` is the toast list, and the reconnect's raise
-        # already announced Cursor on this host.
-        assert good["result"]["wired"] == [], good
-        assert good["result"]["errors"] == [], good
-        assert "error" in bad and "result" not in bad, bad
-
-        # The local half of the first call, untouched by either host.
-        assert reply["local"]["removed"] == [], reply
-
-        assert switched_off["hosts"] == [], switched_off
-        assert switched_off["local"]["removed"] == ["cursor"], switched_off
-
-        # The local half went back off; the hosts kept what they had,
-        # because nothing was sent to them.
+        assert reply["hosts"] == [], reply
+        assert reply["local"]["wired"] == [] and reply["local"]["errors"] == [], reply
+        assert ui_jail.read_integration() == "claude, codex, -grok, -opencode"
         assert ui_jail.read_key() == "off"
-        assert healthy_jail.read_key() == "cursor", "an `off` reached a host"
-        assert wired_agents(healthy_jail) == {"cursor"}
-        assert broken_jail.read_key() is None, "the unwritable host was written anyway"
-        assert not broken_jail.record.exists()
+        after = healthy_jail.config.read_text() if healthy_jail.config.exists() else None
+        assert after == before, "a local `agent.set_hooks` reached the host's config"
+        healthy_jail.assert_no_agent_file()
     finally:
-        # Before teardown, or the tempdir sweep cannot remove it.
-        if broken_config_dir is not None:
-            broken_config_dir.chmod(0o700)
-        broken.teardown()
         healthy.teardown()
 
 

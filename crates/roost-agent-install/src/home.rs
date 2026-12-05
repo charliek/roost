@@ -50,11 +50,6 @@ pub struct Home {
     grok: PathBuf,
     cursor: PathBuf,
     opencode: PathBuf,
-    /// Wire every agent by file, as integration version 3 did. The
-    /// writers stay for `agent install`; this keeps the cases that pin
-    /// their contracts through the wiring engine.
-    #[cfg(test)]
-    every_agent_by_file: bool,
 }
 
 impl Home {
@@ -87,8 +82,6 @@ impl Home {
             grok: dir(Agent::Grok),
             cursor: dir(Agent::Cursor),
             opencode: dir(Agent::Opencode),
-            #[cfg(test)]
-            every_agent_by_file: false,
             config: roost_ui_model::config::config_path_in(
                 &home,
                 env("ROOST_CONFIG").as_deref().map(std::ffi::OsStr::new),
@@ -128,22 +121,6 @@ impl Home {
 
     pub fn path(&self) -> &Path {
         &self.home
-    }
-
-    #[cfg(test)]
-    pub(crate) fn every_agent_by_file(mut self) -> Home {
-        self.every_agent_by_file = true;
-        self
-    }
-
-    /// Whether the wiring engine may write `agent`'s file: only the
-    /// agents this build still delivers by file.
-    pub(crate) fn wires_by_file(&self, agent: Agent) -> bool {
-        #[cfg(test)]
-        if self.every_agent_by_file {
-            return true;
-        }
-        crate::FILE_AGENTS.contains(&agent)
     }
 
     /// The same home with one agent's directory pointed somewhere else.
@@ -217,7 +194,7 @@ impl Home {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roost_agent::ALL_AGENTS;
+    use roost_agent::every_agent;
     use std::collections::HashMap;
 
     fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -257,7 +234,7 @@ mod tests {
             ("OPENCODE_CONFIG_DIR", "/jail/opencode"),
         ]);
         let home = Home::resolve("/home/u", |k| env.get(k).cloned());
-        for agent in ALL_AGENTS {
+        for agent in every_agent() {
             let expected = match agent {
                 Agent::Cursor => "/home/u/.cursor".to_owned(),
                 _ => format!("/jail/{}", agent.source()),

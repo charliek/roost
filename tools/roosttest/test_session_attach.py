@@ -381,9 +381,9 @@ def test_a_second_client_changes_nothing_for_the_first(env):
     Run in one case rather than six, because the failure mode being
     guarded is shared: a single surviving gate would make some arbitrary
     subset of a working window read-only, and which subset is exactly
-    what a user cannot diagnose. The agent jail is what keeps the
-    `set_agent_hooks` leg honest — it writes real files, inside this
-    session's own root.
+    what a user cannot diagnose. `set_agent_hooks` writes nothing since
+    DL-38, but an older client still sends it, so it is still a leg; the
+    agent jail keeps the session's own startup retire inside its root.
     """
     jail = env.jail_agents()
     started(env, ROOST_AGENT_HOOKS_FORCE="1")
@@ -406,8 +406,8 @@ def test_a_second_client_changes_nothing_for_the_first(env):
                 "client": "roosttest",
             },
         )
-        assert wired["errors"] == [], wired
-        assert set(jail.read_record()) == set(wired["wired"]), wired
+        assert wired["errors"] == [] and wired["wired"] == [], wired
+        assert not jail.record.exists(), wired
 
         landed = first.call(
             "session.put_file",

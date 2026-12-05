@@ -1005,11 +1005,10 @@ fn chrome_button(
     }
 }
 
-/// One agent's row on the consent card (plan 064 §3.5).
+/// One agent's row on the Agent Integration card (plan 064 §3.5).
 ///
-/// Highlighted when the agent is installed here: the found rows are what
-/// the card's default answer is about, and the rest are there to be
-/// switched on deliberately.
+/// Highlighted when the agent is installed here, so the rows that matter
+/// on this machine stand out from the ones that are only switches.
 pub fn agent_hooks_row(chrome: &ChromePalette, found: bool) -> impl Fn(&Theme) -> container::Style {
     fixed(container::Style {
         background: found.then_some(Background::Color(chrome.active_tab)),

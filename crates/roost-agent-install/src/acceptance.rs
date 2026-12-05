@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use roost_agent::{Agent, ALL_AGENTS};
+use roost_agent::{every_agent, Agent};
 use tempfile::TempDir;
 
 use crate::codex_hash::{self, Handler};
@@ -58,7 +58,7 @@ fn copy_tree(src: &Path, dst: &Path) {
 fn fixture(name: &str) -> (TempDir, Home) {
     let dir = tempfile::tempdir().unwrap();
     copy_tree(&fixture_root(name), dir.path());
-    let home = Home::rooted(dir.path()).every_agent_by_file();
+    let home = Home::rooted(dir.path());
     (dir, home)
 }
 
@@ -147,22 +147,31 @@ fn keys(value: &Json) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Every agent allowed — what a user who ticked all five rows has.
+/// Every agent with a writer, the retired ones included: what these
+/// cases install, uninstall and retire.
+const EVERY: [Agent; 5] = [
+    Agent::Claude,
+    Agent::Codex,
+    Agent::Grok,
+    Agent::Opencode,
+    Agent::Cursor,
+];
+
+#[test]
+fn every_is_every_adapter_in_order() {
+    assert_eq!(EVERY.to_vec(), every_agent().collect::<Vec<_>>());
+}
+
 fn all() -> ensure::Mode {
-    allow(&ALL_AGENTS)
+    allow(&EVERY)
 }
 
 fn allow(agents: &[Agent]) -> ensure::Mode {
     ensure::Mode::Allow(agents.to_vec())
 }
 
-/// Every row ticked but one — the shape that proves a skip is a skip.
-fn all_but(agent: Agent) -> ensure::Mode {
-    allow(&others(agent))
-}
-
 fn others(agent: Agent) -> Vec<Agent> {
-    ALL_AGENTS.into_iter().filter(|a| *a != agent).collect()
+    EVERY.into_iter().filter(|a| *a != agent).collect()
 }
 
 /// `installed_command` as a JSON string value spells it: the commands
@@ -171,19 +180,8 @@ fn escaped(s: &str) -> String {
     s.replace('"', "\\\"")
 }
 
-/// [`ensure::answer`] and then the startup ensure — the pair nearly
-/// every case here wants.
-fn ensure_answered(
-    home: &Home,
-    mode: &ensure::Mode,
-    guard: Guard,
-) -> Result<ensure::Outcome, crate::InstallError> {
-    ensure::answer(home, mode);
-    ensure::ensure(home, "local", guard)
-}
-
 fn wire_all(home: &Home) -> ensure::Outcome {
-    let outcome = ensure_answered(home, &all(), Guard::PERMITTED).unwrap();
+    let outcome = ensure::install(home, &EVERY, "local", Guard::PERMITTED).unwrap();
     assert!(outcome.is_clean(), "{:?}", outcome.errors);
     outcome
 }
@@ -291,14 +289,14 @@ fn ensure_wires_every_present_agent_and_says_which_were_new() {
 
     let mut wired = outcome.wired.clone();
     wired.sort_by_key(|a| a.source());
-    let mut expected = ALL_AGENTS.to_vec();
+    let mut expected = EVERY.to_vec();
     expected.sort_by_key(|a| a.source());
     assert_eq!(wired, expected, "{outcome:?}");
     assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
 
     // Every agent's file now names Roost's command, and nothing else on
     // the machine got a file it did not ask for.
-    for agent in ALL_AGENTS {
+    for agent in EVERY {
         let file = crate::owned_files(&home, agent)[0].clone();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(
@@ -359,7 +357,7 @@ fn no_agents_file_carries_a_reference_an_agent_cannot_resolve() {
     let (dir, home) = fixture("all");
     wire_all(&home);
 
-    for agent in ALL_AGENTS.iter().filter(|a| **a != Agent::Opencode) {
+    for agent in EVERY.iter().filter(|a| **a != Agent::Opencode) {
         // codex's second file is `config.toml`, which carries hashes
         // rather than commands; `commands_on_disk` reads only the JSON.
         let (ours, _) = commands_on_disk(&home, *agent);
@@ -413,7 +411,7 @@ fn ensure_refreshes_an_install_left_by_the_previous_version() {
         codex_hash::trusted_hash(event, None, &Handler::roost(command, timeout)).unwrap()
     };
     let per_agent = |home: &Home| -> Vec<(Agent, Vec<String>, Vec<String>)> {
-        ALL_AGENTS
+        EVERY
             .iter()
             .filter(|a| **a != Agent::Opencode)
             .map(|a| {
@@ -425,7 +423,7 @@ fn ensure_refreshes_an_install_left_by_the_previous_version() {
     let fresh = per_agent(&home);
 
     // Rewind every file to what the previous release wrote.
-    for agent in ALL_AGENTS {
+    for agent in EVERY {
         let now = installed_command(agent);
         let then = owned_commands(agent)[1].clone();
         for file in crate::owned_files(&home, agent) {
@@ -479,7 +477,7 @@ fn ensure_refreshes_an_install_left_by_the_previous_version() {
     let outcome = wire_all(&home);
     let mut refreshed: Vec<&str> = outcome.refreshed.iter().map(|a| a.source()).collect();
     refreshed.sort_unstable();
-    let mut every: Vec<&str> = ALL_AGENTS.iter().map(|a| a.source()).collect();
+    let mut every: Vec<&str> = EVERY.iter().map(|a| a.source()).collect();
     every.sort_unstable();
     assert_eq!(
         refreshed, every,
@@ -551,7 +549,7 @@ fn ensure_refreshes_an_install_left_by_the_previous_version() {
         "{plugin}"
     );
     let (record, _) = state::load(&home).unwrap();
-    for agent in ALL_AGENTS {
+    for agent in EVERY {
         assert_eq!(
             state::entry(&record, agent).unwrap().integration_version,
             INTEGRATION_VERSION,
@@ -561,7 +559,7 @@ fn ensure_refreshes_an_install_left_by_the_previous_version() {
     }
 
     // And it is done: a second ensure has nothing left to write.
-    for agent in ALL_AGENTS {
+    for agent in EVERY {
         let plan = ensure::plan(agent, &home, &all()).unwrap();
         assert!(plan.is_noop(), "{} would edit again", agent.source());
     }
@@ -591,55 +589,6 @@ fn set_roost_timeouts(value: &mut Json, agent: Agent, timeout: u64) {
             .for_each(|item| set_roost_timeouts(item, agent, timeout)),
         _ => {}
     }
-}
-
-/// The toast list is the record's, not the run's.
-///
-/// The gap this closes: wire on a machine through one surface that
-/// cannot toast (`roostctl`, which has nowhere to show one and so
-/// leaves `noticed` false on purpose), then start the UI that can. That
-/// second run wires nothing — every agent is already current — so a
-/// toast driven by `outcome.wired` would never fire, and `noticed` would
-/// stay false forever. `unnoticed` is read off the record, so the second
-/// run has something to say and the third does not.
-#[test]
-fn the_second_ensure_still_has_the_unannounced_agents_to_toast() {
-    let (dir, home) = fixture("all");
-
-    let first = wire_all(&home);
-    let mut expected = ALL_AGENTS.to_vec();
-    expected.sort_by_key(|a| a.source());
-    let mut unnoticed = first.unnoticed.clone();
-    unnoticed.sort_by_key(|a| a.source());
-    assert_eq!(unnoticed, expected, "{first:?}");
-
-    // Nobody said anything. A second ensure wires nothing at all — and
-    // still owes the user the sentence.
-    let second = ensure_answered(&home, &all(), Guard::PERMITTED).unwrap();
-    assert!(second.wired.is_empty(), "{second:?}");
-    assert_eq!(second.current.len(), ALL_AGENTS.len(), "{second:?}");
-    let mut unnoticed = second.unnoticed.clone();
-    unnoticed.sort_by_key(|a| a.source());
-    assert_eq!(unnoticed, expected, "{second:?}");
-
-    // Once it has been said, it is never said again — including across
-    // the refresh a version bump would drive.
-    assert!(state::mark_noticed(&home, &ALL_AGENTS).unwrap());
-    let third = ensure_answered(&home, &all(), Guard::PERMITTED).unwrap();
-    assert!(third.unnoticed.is_empty(), "{third:?}");
-    drop(dir);
-}
-
-/// An agent nobody allowed has no record entry, so it is not on the
-/// toast list either — the sentence names what Roost actually wired.
-#[test]
-fn a_skipped_agent_is_never_on_the_toast_list() {
-    let (dir, home) = fixture("all");
-    let outcome = ensure_answered(&home, &all_but(Agent::Codex), Guard::PERMITTED).unwrap();
-    assert!(outcome.is_clean(), "{:?}", outcome.errors);
-    assert!(!outcome.unnoticed.contains(&Agent::Codex), "{outcome:?}");
-    assert!(outcome.unnoticed.contains(&Agent::Claude), "{outcome:?}");
-    drop(dir);
 }
 
 /// W3's first half: on a home with all five agents present, an install
@@ -749,7 +698,7 @@ fn an_uninstall_puts_a_canonically_laid_out_file_back_byte_for_byte() {
     wire_all(&home);
     assert_ne!(snapshot(dir.path()), before, "the install changed nothing");
 
-    let outcome = ensure::uninstall(&home, &ALL_AGENTS, Guard::PERMITTED).unwrap();
+    let outcome = ensure::uninstall(&home, &EVERY, Guard::PERMITTED).unwrap();
     assert!(outcome.is_clean(), "{:?}", outcome.errors);
 
     let after = snapshot(dir.path());
@@ -798,11 +747,11 @@ fn an_uninstall_never_deletes_a_file_that_was_already_there() {
     }
 }
 
-/// `off` cleans "every file the state record names", which is what makes
-/// a record pointing at a `CODEX_HOME` the user has since moved away
+/// An uninstall cleans "every file the state record names", which is what
+/// makes a record pointing at a `CODEX_HOME` the user has since moved away
 /// from still get cleaned instead of orphaned.
 #[test]
-fn off_cleans_a_recorded_file_at_a_config_dir_that_has_since_moved() {
+fn an_uninstall_cleans_a_recorded_file_at_a_config_dir_that_has_since_moved() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("old-codex");
     std::fs::create_dir_all(&old).unwrap();
@@ -818,7 +767,7 @@ fn off_cleans_a_recorded_file_at_a_config_dir_that_has_since_moved() {
     // to unwire. The record still names the old file.
     let now = Home::rooted(dir.path());
     std::fs::create_dir_all(now.agent_dir(Agent::Codex)).unwrap();
-    let outcome = ensure::reconcile(&now, &ensure::Mode::Off, "local", Guard::PERMITTED).unwrap();
+    let outcome = ensure::uninstall(&now, &[Agent::Codex], Guard::PERMITTED).unwrap();
     assert!(outcome.is_clean(), "{:?}", outcome.errors);
 
     assert!(
@@ -916,13 +865,13 @@ fn a_non_canonical_file_is_restored_semantically_and_keeps_its_line_endings() {
 
 /// The idempotency assertion the plan pins: a second run *plans* nothing.
 /// mtimes are a secondary check at best — this is the one that means
-/// "Roost will not rewrite your files on every launch".
+/// "Roost will not rewrite your files every time it is asked".
 #[test]
-fn a_second_ensure_plans_zero_edits() {
+fn a_second_install_plans_zero_edits() {
     let (_dir, home) = fixture("all");
     wire_all(&home);
 
-    for agent in ALL_AGENTS {
+    for agent in EVERY {
         let plan = ensure::plan(agent, &home, &all()).unwrap();
         assert!(
             plan.is_noop(),
@@ -935,11 +884,11 @@ fn a_second_ensure_plans_zero_edits() {
         );
     }
 
-    let second = ensure_answered(&home, &all(), Guard::PERMITTED).unwrap();
+    let second = ensure::install(&home, &EVERY, "local", Guard::PERMITTED).unwrap();
     assert!(second.wired.is_empty(), "{:?}", second.wired);
     assert!(second.refreshed.is_empty(), "{:?}", second.refreshed);
-    assert_eq!(second.current.len(), ALL_AGENTS.len());
-    assert!(!second.wrote, "a no-op ensure wrote something");
+    assert_eq!(second.current.len(), EVERY.len());
+    assert!(!second.wrote, "a no-op install wrote something");
 }
 
 /// The dotfile-manager case. Replacing the link with a regular file
@@ -986,7 +935,7 @@ fn a_malformed_file_is_skipped_with_a_reason() {
     let (dir, home) = fixture("malformed");
     let before = snapshot(dir.path());
 
-    let outcome = ensure_answered(&home, &all(), Guard::PERMITTED).unwrap();
+    let outcome = ensure::install(&home, &EVERY, "local", Guard::PERMITTED).unwrap();
     assert!(outcome.is_clean(), "{:?}", outcome.errors);
 
     let reasons: BTreeMap<&str, &SkipReason> = outcome
@@ -1013,7 +962,7 @@ fn a_malformed_file_is_skipped_with_a_reason() {
     assert_eq!(after, before);
 
     // An uninstall is just as careful.
-    ensure::uninstall(&home, &ALL_AGENTS, Guard::PERMITTED).unwrap();
+    ensure::uninstall(&home, &EVERY, Guard::PERMITTED).unwrap();
     let after: BTreeMap<_, _> = snapshot(dir.path())
         .into_iter()
         .filter(|(path, _)| !path.starts_with(".config/roost"))
@@ -1087,10 +1036,10 @@ fn a_foreign_entry_and_an_edited_one_both_survive() {
     drop(dir);
 }
 
-/// `agent install <name>` is an explicit instruction. `agent-hooks =
-/// off` is a default. Explicit wins.
+/// `agent install <name>` writes the entries whatever the switches say,
+/// and `agent uninstall` takes exactly those back out.
 #[test]
-fn an_explicit_install_wires_even_while_the_mode_is_off() {
+fn an_explicit_install_wires_and_an_uninstall_takes_it_back() {
     let (_dir, home) = fixture("all");
     let outcome = ensure::install(&home, &[Agent::Codex], "local", Guard::PERMITTED).unwrap();
     assert_eq!(outcome.wired, vec![Agent::Codex]);
@@ -1098,27 +1047,27 @@ fn an_explicit_install_wires_even_while_the_mode_is_off() {
         .unwrap()
         .contains("agent-hook codex"));
 
-    // `off` is still `off` for everything the user did not ask for —
-    // and it does take the explicit one back out, which is what makes
-    // `off` mean off.
-    let outcome = ensure::reconcile(&home, &ensure::Mode::Off, "local", Guard::PERMITTED).unwrap();
+    let outcome = ensure::uninstall(&home, &EVERY, Guard::PERMITTED).unwrap();
     assert_eq!(outcome.removed, vec![Agent::Codex]);
     assert!(!std::fs::read_to_string(codex::hooks_path(&home))
         .unwrap()
         .contains("agent-hook codex"));
 }
 
-/// `off` on a machine Roost never wired must be inert — no record, no
-/// touched file, nothing.
+/// An uninstall on a machine Roost never wired must be inert — no
+/// record, no touched file, nothing.
 #[test]
-fn off_with_nothing_to_remove_writes_nothing() {
+fn an_uninstall_with_nothing_to_remove_writes_nothing() {
     let (dir, home) = fixture("all");
     let before = snapshot(dir.path());
 
-    let outcome = ensure::reconcile(&home, &ensure::Mode::Off, "local", Guard::PERMITTED).unwrap();
+    let outcome = ensure::uninstall(&home, &EVERY, Guard::PERMITTED).unwrap();
     assert!(outcome.is_clean(), "{:?}", outcome.errors);
     assert!(outcome.removed.is_empty());
-    assert!(!outcome.wrote, "off wrote something with nothing to remove");
+    assert!(
+        !outcome.wrote,
+        "the uninstall wrote something with nothing to remove"
+    );
     // Roost's own lock file is the one thing that appears — taking the
     // lock is how "nothing happened" is established in the first place.
     let after: BTreeMap<_, _> = snapshot(dir.path())
@@ -1129,53 +1078,36 @@ fn off_with_nothing_to_remove_writes_nothing() {
     assert!(!home.record_path().exists());
 }
 
-/// `off` also cleans an agent the record names but the machine no longer
-/// has — the record is trusted *and* the agents are rescanned, because
-/// either alone leaves a case behind.
+/// Uninstalling every agent leaves nothing of Roost's behind, the state
+/// record included.
 #[test]
-fn off_cleans_an_agent_the_record_remembers() {
+fn an_uninstall_of_every_agent_clears_the_record() {
     let (_dir, home) = fixture("all");
     wire_all(&home);
     assert!(state::entry(&state::load(&home).unwrap().0, Agent::Grok).is_some());
 
-    let outcome = ensure::reconcile(&home, &ensure::Mode::Off, "local", Guard::PERMITTED).unwrap();
+    let outcome = ensure::uninstall(&home, &EVERY, Guard::PERMITTED).unwrap();
     assert!(outcome.is_clean(), "{:?}", outcome.errors);
     assert!(!grok::hooks_path(&home).exists());
     assert!(!opencode::plugin_path(&home).exists());
     assert!(
         state::load(&home).unwrap().0.is_empty(),
-        "the record survived off"
+        "the record survived the uninstall"
     );
 }
 
-/// An agent the key does not name is left alone, and says why.
-#[test]
-fn an_agent_outside_the_allow_list_is_left_alone_and_says_so() {
-    let (_dir, home) = fixture("all");
-    let outcome = ensure_answered(&home, &all_but(Agent::Cursor), Guard::PERMITTED).unwrap();
-    assert!(!outcome.wired.contains(&Agent::Cursor));
-    assert!(outcome
-        .skipped
-        .iter()
-        .any(|s| s.agent == Agent::Cursor && matches!(s.reason, SkipReason::NotAllowed)));
-    assert!(!std::fs::read_to_string(cursor::hooks_path(&home))
-        .unwrap()
-        .contains("ROOST_AGENT_HOOK"));
-}
-
-/// Two ensures at once. The lock spans plan **and** apply, so the second
+/// Two installs at once. The lock spans plan **and** apply, so the second
 /// sees the first's result rather than a pre-image of it — without that,
 /// both would plan an append and the file would end up with Roost's
 /// entry twice, or with one of the two writes lost.
 #[test]
-fn two_concurrent_ensures_leave_exactly_one_entry() {
+fn two_concurrent_installs_leave_exactly_one_entry() {
     let (_dir, home) = fixture("all");
-    ensure::answer(&home, &all());
     let a = home.clone();
     let b = home.clone();
 
-    let left = std::thread::spawn(move || ensure::ensure(&a, "local", Guard::PERMITTED));
-    let right = std::thread::spawn(move || ensure::ensure(&b, "local", Guard::PERMITTED));
+    let left = std::thread::spawn(move || ensure::install(&a, &EVERY, "local", Guard::PERMITTED));
+    let right = std::thread::spawn(move || ensure::install(&b, &EVERY, "local", Guard::PERMITTED));
     for outcome in [
         left.join().unwrap().unwrap(),
         right.join().unwrap().unwrap(),
@@ -1239,9 +1171,6 @@ fn a_user_edit_between_plan_and_apply_is_refused_not_clobbered() {
 #[test]
 fn the_test_mode_refusal_stops_every_verb_before_it_writes() {
     let (dir, home) = fixture("all");
-    // Answered before the snapshot: the key is the *user's* write, and
-    // what this case is about is that the engine adds nothing to it.
-    ensure::answer(&home, &all());
     let before = snapshot(dir.path());
     let jailed = Guard {
         test_mode: true,
@@ -1249,12 +1178,10 @@ fn the_test_mode_refusal_stops_every_verb_before_it_writes() {
     };
 
     for result in [
-        ensure::ensure(&home, "local", jailed),
-        ensure::reconcile(&home, &ensure::Mode::Off, "local", jailed),
-        ensure::raise(&home, &ALL_AGENTS, "remote", jailed),
-        ensure::set_hooks(&home, &all(), "local", jailed),
-        ensure::install(&home, &ALL_AGENTS, "local", jailed),
-        ensure::uninstall(&home, &ALL_AGENTS, jailed),
+        ensure::set_hooks(&home, &all(), jailed).map(drop),
+        ensure::install(&home, &EVERY, "local", jailed).map(drop),
+        ensure::uninstall(&home, &EVERY, jailed).map(drop),
+        crate::retire::retire(&home, jailed, false).map(drop),
     ] {
         assert!(matches!(
             result.unwrap_err(),
@@ -1268,7 +1195,9 @@ fn the_test_mode_refusal_stops_every_verb_before_it_writes() {
         test_mode: true,
         forced: true,
     };
-    assert!(ensure::ensure(&home, "local", forced).unwrap().is_clean());
+    assert!(ensure::install(&home, &EVERY, "local", forced)
+        .unwrap()
+        .is_clean());
 }
 
 /// An agent that is not installed is not a problem to report — it is a
@@ -1278,15 +1207,15 @@ fn the_test_mode_refusal_stops_every_verb_before_it_writes() {
 fn an_absent_agent_is_skipped_and_gets_no_directory() {
     let dir = tempfile::tempdir().unwrap();
     let home = Home::rooted(dir.path());
-    let outcome = ensure_answered(&home, &all(), Guard::PERMITTED).unwrap();
+    let outcome = ensure::install(&home, &EVERY, "local", Guard::PERMITTED).unwrap();
 
     assert!(outcome.wired.is_empty());
-    assert_eq!(outcome.skipped.len(), ALL_AGENTS.len());
-    assert!(outcome.skipped.iter().all(|s| match s.agent {
-        Agent::Cursor => matches!(s.reason, SkipReason::NotPresent),
-        _ => matches!(s.reason, SkipReason::NoFileNeeded),
-    }));
-    for agent in ALL_AGENTS {
+    assert_eq!(outcome.skipped.len(), EVERY.len());
+    assert!(outcome
+        .skipped
+        .iter()
+        .all(|s| matches!(s.reason, SkipReason::NotPresent)));
+    for agent in EVERY {
         assert!(!home.agent_dir(agent).exists(), "{}", agent.source());
     }
 }
@@ -1295,7 +1224,7 @@ fn an_absent_agent_is_skipped_and_gets_no_directory() {
 fn status_reports_present_wired_and_current_per_agent() {
     let (_dir, home) = fixture("all");
     let before = ensure::status(&home, &all()).unwrap();
-    assert_eq!(before.len(), ALL_AGENTS.len());
+    assert_eq!(before.len(), EVERY.len());
     assert!(before.iter().all(|s| s.present));
     assert!(before.iter().all(|s| s.wired.is_none()));
     assert!(before.iter().all(|s| !s.up_to_date));
@@ -1308,7 +1237,7 @@ fn status_reports_present_wired_and_current_per_agent() {
     assert!(after.iter().all(|s| s.up_to_date));
     assert!(after.iter().all(|s| !s.noticed), "the toast fired early");
 
-    crate::mark_noticed(&home, &ALL_AGENTS).unwrap();
+    crate::mark_noticed(&home, &EVERY).unwrap();
     assert!(ensure::status(&home, &all())
         .unwrap()
         .iter()
@@ -1319,16 +1248,16 @@ fn row(rows: &[ensure::Status], agent: Agent) -> &ensure::Status {
     rows.iter().find(|row| row.agent == agent).expect("a row")
 }
 
-/// The consent the whole of plan 064 is about: a key naming one agent
-/// wires that agent and **touches nobody else's file**. The bytes are
-/// asserted, not the outcome's lists — a skip that still wrote would
-/// report itself correctly and be exactly the bug.
+/// An install naming one agent wires that agent and **touches nobody
+/// else's file**. The bytes are asserted, not the outcome's lists — a
+/// skip that still wrote would report itself correctly and be exactly
+/// the bug.
 #[test]
-fn an_allow_list_wires_what_it_names_and_only_that() {
+fn an_install_wires_what_it_names_and_only_that() {
     let (dir, home) = fixture("all");
     let untouched = snapshot(dir.path());
 
-    let outcome = ensure_answered(&home, &allow(&[Agent::Claude]), Guard::PERMITTED).unwrap();
+    let outcome = ensure::install(&home, &[Agent::Claude], "local", Guard::PERMITTED).unwrap();
     assert!(outcome.is_clean(), "{:?}", outcome.errors);
 
     let after = snapshot(dir.path());
@@ -1345,18 +1274,15 @@ fn an_allow_list_wires_what_it_names_and_only_that() {
         }
     }
     assert_eq!(outcome.wired, vec![Agent::Claude]);
-    assert!(outcome
-        .skipped
-        .iter()
-        .any(|skip| skip.agent == Agent::Codex && matches!(skip.reason, SkipReason::NotAllowed)));
+    assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
 }
 
-/// An upgrade reaches an allowed agent and stops at the boundary. The
-/// stale entry of an agent nobody allowed is not Roost's to bring
+/// A refresh reaches the agent an install names and stops there. The
+/// stale entry of an agent nobody named is not Roost's to bring
 /// forward — rewriting it would be a write into a file the user never
-/// consented to, dressed up as maintenance.
+/// asked about, dressed up as maintenance.
 #[test]
-fn a_stale_entry_is_refreshed_only_for_an_allowed_agent() {
+fn a_stale_entry_is_refreshed_only_for_the_named_agent() {
     let (_dir, home) = fixture("all");
     wire_all(&home);
 
@@ -1379,11 +1305,11 @@ fn a_stale_entry_is_refreshed_only_for_an_allowed_agent() {
     rewind(Agent::Claude);
     let cursor_was = rewind(Agent::Cursor);
 
-    let outcome = ensure_answered(&home, &allow(&[Agent::Claude]), Guard::PERMITTED).unwrap();
+    let outcome = ensure::install(&home, &[Agent::Claude], "local", Guard::PERMITTED).unwrap();
     assert_eq!(
         std::fs::read_to_string(cursor::hooks_path(&home)).unwrap(),
         cursor_was,
-        "a not-allowed agent's stale entry was rewritten"
+        "an unnamed agent's stale entry was rewritten"
     );
     assert!(std::fs::read_to_string(claude::settings_path(&home))
         .unwrap()
@@ -1391,121 +1317,23 @@ fn a_stale_entry_is_refreshed_only_for_an_allowed_agent() {
     assert_eq!(outcome.refreshed, vec![Agent::Claude]);
 }
 
-/// What `ensure` must never do and `reconcile` must: narrowing the key
-/// and reconciling takes the dropped agent's entries back out.
-#[test]
-fn reconcile_wires_the_newly_allowed_and_unwires_the_rest() {
-    let (_dir, home) = fixture("all");
-    ensure_answered(&home, &allow(&[Agent::Claude]), Guard::PERMITTED).unwrap();
-
-    let outcome =
-        ensure::reconcile(&home, &allow(&[Agent::Codex]), "local", Guard::PERMITTED).unwrap();
-    assert!(outcome.is_clean(), "{:?}", outcome.errors);
-    assert_eq!(outcome.wired, vec![Agent::Codex]);
-    assert_eq!(outcome.removed, vec![Agent::Claude]);
-    assert!(std::fs::read_to_string(codex::hooks_path(&home))
-        .unwrap()
-        .contains("ROOST_AGENT_HOOK"));
-    assert!(!std::fs::read_to_string(claude::settings_path(&home))
-        .unwrap()
-        .contains("ROOST_AGENT_HOOK"));
-}
-
-/// `reconcile(off)` is the explicit sweep, and it comes back to the byte
-/// on a file already in the printer's layout — the same claim
-/// `an_uninstall_puts_a_canonically_laid_out_file_back_byte_for_byte`
-/// makes of the named verb.
-#[test]
-fn reconcile_off_restores_the_fixture_byte_for_byte() {
-    let (dir, home) = fixture("all");
-    let before = snapshot(dir.path());
-    wire_all(&home);
-    assert_ne!(snapshot(dir.path()), before, "the install changed nothing");
-
-    let outcome = ensure::reconcile(&home, &ensure::Mode::Off, "local", Guard::PERMITTED).unwrap();
-    assert!(outcome.is_clean(), "{:?}", outcome.errors);
-
-    let restored: BTreeMap<_, _> = snapshot(dir.path())
-        .into_iter()
-        .filter(|(path, _)| !path.starts_with(".config/roost"))
-        .collect();
-    assert_eq!(restored, before);
-}
-
-/// A raise is additive, and the agent it was not asked about is the
-/// proof. grok here stands for anything else Roost owns on that machine
-/// — a second client's agent, or one the user installed by hand — and a
-/// connecting client that could quietly unwire it would make every
-/// reconnect a race between two people's choices.
-#[test]
-fn a_raise_never_removes_an_agent_it_was_not_asked_about() {
-    let (_dir, home) = fixture("all");
-    ensure::install(&home, &[Agent::Grok], "local", Guard::PERMITTED).unwrap();
-    // The machine this models: grok already wired, and nobody has
-    // answered the key on this host.
-    std::fs::remove_file(home.config_path()).unwrap();
-
-    let done = ensure::raise(&home, &[Agent::Claude], "charlie-mbp", Guard::PERMITTED).unwrap();
-    assert_eq!(done.wired, vec![Agent::Claude]);
-    assert!(
-        std::fs::read_to_string(grok::hooks_path(&home))
-            .unwrap()
-            .contains("ROOST_AGENT_HOOK"),
-        "the raise unwired an agent it was not asked about"
-    );
-    assert_eq!(hooks_key(&home), "agent-hooks = claude");
-
-    // And status says exactly that: wired on disk, not in the key.
-    let rows = ensure::status(&home, &allow(&[Agent::Claude])).unwrap();
-    assert!(!row(&rows, Agent::Grok).allowed);
-    assert!(row(&rows, Agent::Grok).entries_on_disk);
-
-    // Naming it explicitly is how it joins the key.
-    ensure::install(&home, &[Agent::Grok], "local", Guard::PERMITTED).unwrap();
-    assert_eq!(hooks_key(&home), "agent-hooks = claude, grok");
-}
-
-/// An empty allow-list is `off` in the file, never an empty value.
-///
-/// An empty value parses back as `Ask`, so a `set_hooks` that spelled it
-/// that way would unwire everything and then ask the user again on the
-/// next launch — the one answer the consent dialog is supposed to make
-/// stick.
+/// An empty switch list is `off` in the file, never an empty value: an
+/// empty `agent-integration` reads as an absent key, which hands the
+/// decision back to the defaults — every agent on.
 #[test]
 fn switching_every_agent_off_writes_off_not_an_empty_value() {
     let (_dir, home) = fixture("all");
-    ensure::set_hooks(&home, &all(), "local", Guard::PERMITTED).unwrap();
+    ensure::set_hooks(&home, &all(), Guard::PERMITTED).unwrap();
 
-    let done = ensure::set_hooks(&home, &allow(&[]), "local", Guard::PERMITTED).unwrap();
+    assert!(ensure::set_hooks(&home, &allow(&[]), Guard::PERMITTED).unwrap());
+    let text = std::fs::read_to_string(home.config_path()).unwrap();
+    assert!(text.contains("agent-integration = off"), "{text}");
     assert_eq!(hooks_key(&home), "agent-hooks = off");
-    assert!(done.wrote);
-    assert!(!claude::settings_path(&home)
-        .exists()
-        .then(|| std::fs::read_to_string(claude::settings_path(&home)).unwrap())
-        .is_some_and(|text| text.contains("ROOST_AGENT_HOOK")));
 }
 
-/// A raise that adds nothing must not touch the key at all — least of
-/// all lower an unanswered one to `off`, which is what spelling an empty
-/// union would do.
-#[test]
-fn a_raise_with_no_agents_leaves_an_unanswered_key_unanswered() {
-    let (_dir, home) = fixture("all");
-    assert!(!home.config_path().exists(), "the fixture came with a key");
-
-    let done = ensure::raise(&home, &[], "charlie-mbp", Guard::PERMITTED).unwrap();
-    assert!(done.wired.is_empty(), "{done:?}");
-    assert!(
-        !home.config_path().exists(),
-        "a raise that allowed nothing wrote the key anyway"
-    );
-}
-
-/// A `config.conf` symlinked into a dotfiles repo survives a key write.
-///
-/// This is not hypothetical since plan 064: a connecting client raises
-/// this machine's `agent-hooks` with nobody at the keyboard, so a rename
-/// onto the link would quietly detach the file the user's repo tracks.
+/// A `config.conf` symlinked into a dotfiles repo survives a key write:
+/// a rename onto the link would quietly detach the file the user's repo
+/// tracks.
 #[test]
 fn a_symlinked_config_is_written_through_not_replaced() {
     let (dir, home) = fixture("all");
@@ -1522,96 +1350,23 @@ fn a_symlinked_config_is_written_through_not_replaced() {
     let _ = std::fs::remove_file(link);
     std::os::unix::fs::symlink(&real, link).unwrap();
 
-    ensure::raise(&home, &[Agent::Claude], "charlie-mbp", Guard::PERMITTED).unwrap();
+    ensure::set_hooks(&home, &allow(&[Agent::Claude]), Guard::PERMITTED).unwrap();
 
     assert!(
         link.symlink_metadata().unwrap().file_type().is_symlink(),
-        "the raise replaced the symlink with a regular file"
+        "the key write replaced the symlink with a regular file"
     );
     let text = std::fs::read_to_string(&real).unwrap();
-    assert!(text.contains("agent-hooks = claude"), "{text}");
+    assert!(
+        text.contains("agent-integration = claude, -codex, -grok, -opencode"),
+        "{text}"
+    );
     assert!(text.contains("theme = roost-dark"), "{text}");
 }
 
-/// A raise onto a key that says `off` produces the client's list (plan
-/// 064 §3.3). The contentious half, pinned: a host has no screen to ask
-/// on, so the client in front of the user is the only authority there
-/// is, and a remote `off` nobody can lift would leave that user with no
-/// way to say yes.
-#[test]
-fn a_raise_onto_off_produces_the_clients_list() {
-    let (_dir, home) = fixture("all");
-    ensure::set_hooks(&home, &ensure::Mode::Off, "local", Guard::PERMITTED).unwrap();
-    assert_eq!(hooks_key(&home), "agent-hooks = off");
-
-    ensure::raise(&home, &[Agent::Claude], "charlie-mbp", Guard::PERMITTED).unwrap();
-    assert_eq!(hooks_key(&home), "agent-hooks = claude");
-}
-
-/// Taking all of them out is an answer, and it is written down. Without
-/// this the next launch has an unanswered key and asks again — which is
-/// the dialog reappearing immediately after the user said no.
-#[test]
-fn uninstalling_every_agent_writes_off() {
-    let (_dir, home) = fixture("all");
-    wire_all(&home);
-    ensure::uninstall(&home, &ALL_AGENTS, Guard::PERMITTED).unwrap();
-    assert_eq!(hooks_key(&home), "agent-hooks = off");
-}
-
-/// Two clients raising at once. The key is read **and** written inside
-/// the lock, so the second sees the first's list rather than the
-/// pre-image of it — read it outside and one of the two consents is
-/// silently dropped.
-///
-/// Both threads are started against a lock this test holds, so they are
-/// certain to overlap rather than merely likely to.
-#[test]
-fn two_concurrent_raises_keep_both_agents() {
-    let (_dir, home) = fixture("all");
-    let held =
-        roost_ui_model::config::ConfigLock::acquire(home.config_path()).expect("take the lock");
-    let a = home.clone();
-    let b = home.clone();
-
-    let left =
-        std::thread::spawn(move || ensure::raise(&a, &[Agent::Claude], "one", Guard::PERMITTED));
-    let right =
-        std::thread::spawn(move || ensure::raise(&b, &[Agent::Codex], "two", Guard::PERMITTED));
-    // Long enough for both to be parked on the lock, and two orders of
-    // magnitude inside `LOCK_DEADLINE`.
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    drop(held);
-
-    for outcome in [
-        left.join().unwrap().unwrap(),
-        right.join().unwrap().unwrap(),
-    ] {
-        assert!(outcome.is_clean(), "{:?}", outcome.errors);
-    }
-    assert_eq!(hooks_key(&home), "agent-hooks = claude, codex");
-    for agent in [Agent::Claude, Agent::Codex] {
-        assert!(
-            std::fs::read_to_string(&crate::owned_files(&home, agent)[0])
-                .unwrap()
-                .contains("ROOST_AGENT_HOOK"),
-            "{}",
-            agent.source()
-        );
-    }
-}
-
-/// The key is the permission, so a key that cannot be written is a run
-/// that has not been permitted: it fails, and no agent's file is
-/// touched. Writing the files first and the key second would leave a
-/// machine wired by a consent nothing recorded.
-///
-/// An unwritable config *directory* now fails one step earlier than it
-/// used to — at `config.lock`, which lives beside the resolved config
-/// rather than under `~/.config/roost` — so this pins the refusal on the
-/// lock. Same class either way (`ReadOnly`), and the same consequence:
-/// nothing on this machine is wired by a consent that could not be
-/// recorded.
+/// A config that cannot be written fails at `config.lock`, which lives
+/// beside the resolved config rather than under `~/.config/roost`, and
+/// touches no agent file.
 #[test]
 fn a_config_that_cannot_be_written_wires_nothing() {
     use std::os::unix::fs::PermissionsExt;
@@ -1629,7 +1384,7 @@ fn a_config_that_cannot_be_written_wires_nothing() {
     let before = snapshot(dir.path());
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-    let refused = ensure::set_hooks(&home, &all(), "local", Guard::PERMITTED).unwrap_err();
+    let refused = ensure::set_hooks(&home, &all(), Guard::PERMITTED).unwrap_err();
 
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     let crate::InstallError::ReadOnly { path } = &refused else {
@@ -1648,8 +1403,8 @@ fn a_config_that_cannot_be_written_wires_nothing() {
     assert_eq!(agent_files(snapshot(dir.path())), agent_files(before));
 }
 
-/// The two fields the Mac consent sheet renders: whether the key names
-/// this agent, and which files ticking its row would touch.
+/// Whether the mode names this agent, and which files its entries live
+/// in.
 #[test]
 fn status_carries_the_allow_flag_and_the_files_a_row_would_touch() {
     let (_dir, home) = fixture("all");
@@ -1663,7 +1418,7 @@ fn status_carries_the_allow_flag_and_the_files_a_row_would_touch() {
         row(&rows, Agent::Codex).files,
         vec![codex::hooks_path(&home), codex::config_path(&home)]
     );
-    for agent in ALL_AGENTS {
+    for agent in EVERY {
         assert!(!row(&rows, agent).files.is_empty(), "{}", agent.source());
     }
 }
@@ -1675,6 +1430,7 @@ mod retire_cases {
     use super::*;
     use crate::jsonedit;
     use crate::retire::{self, Leftover, LeftoverReason, RETIRE_VERSION};
+    use roost_agent::ALL_AGENTS;
 
     fn retire_now(home: &Home) -> crate::RetireOutcome {
         let outcome = retire::retire(home, Guard::PERMITTED, false).unwrap();
@@ -1739,34 +1495,31 @@ mod retire_cases {
         std::fs::read_to_string(claude::settings_path(home)).unwrap()
     }
 
-    /// The upgrade path: a machine wired by v0.1.0 for every agent comes
-    /// back to its pre-Roost bytes for all but Cursor, which the user
-    /// opted into and which is still delivered by file.
+    /// The upgrade path: a machine wired by v0.1.0 for every agent, Cursor
+    /// included, comes back to its pre-Roost bytes (DL-38).
     #[test]
-    fn an_upgrade_restores_every_agent_but_cursor_byte_for_byte() {
+    fn an_upgrade_restores_every_agent_byte_for_byte() {
         let (dir, home) = fixture("all");
         let before = user_files(dir.path());
         wire_all(&home);
-        let wired = user_files(dir.path());
+        roost_ui_model::config::set_key(
+            home.config_path(),
+            "agent-hooks",
+            "claude, codex, grok, cursor, opencode",
+        )
+        .unwrap();
         let on_before: Vec<bool> = ALL_AGENTS.iter().map(|a| agent_on(&home, *a)).collect();
 
         let outcome = retire_now(&home);
-        assert_eq!(
-            outcome.retired,
-            vec![Agent::Claude, Agent::Codex, Agent::Grok, Agent::Opencode]
-        );
+        assert_eq!(outcome.retired, EVERY.to_vec());
         assert!(outcome.leftovers.is_empty(), "{:?}", outcome.leftovers);
         assert_eq!(outcome.unnoticed, outcome.retired);
 
         let after = user_files(dir.path());
         for (path, bytes) in &after {
-            let want = if path.starts_with(".cursor") {
-                &wired[path]
-            } else {
-                before
-                    .get(path)
-                    .unwrap_or_else(|| panic!("{} was left", path.display()))
-            };
+            let want = before
+                .get(path)
+                .unwrap_or_else(|| panic!("{} was left", path.display()));
             assert_eq!(
                 String::from_utf8_lossy(bytes),
                 String::from_utf8_lossy(want),
@@ -1778,16 +1531,13 @@ mod retire_cases {
             assert!(after.contains_key(path), "{} was deleted", path.display());
         }
 
-        // The answer carries over, and the shadow keeps only Cursor, so
-        // neither this build's ensure nor an older one puts anything back.
+        // The answer carries over without Cursor, and the shadow says
+        // `off`, so no older build puts anything back.
         assert_eq!(
             key_line(&home, "agent-integration").as_deref(),
-            Some("claude, codex, grok, cursor, opencode")
+            Some("claude, codex, grok, opencode")
         );
-        assert_eq!(key_line(&home, "agent-hooks").as_deref(), Some("cursor"));
-        let again = ensure::ensure(&home, "local", Guard::PERMITTED).unwrap();
-        assert!(again.is_clean());
-        assert_eq!(user_files(dir.path()), after, "ensure re-added an entry");
+        assert_eq!(key_line(&home, "agent-hooks").as_deref(), Some("off"));
         let on_after: Vec<bool> = ALL_AGENTS.iter().map(|a| agent_on(&home, *a)).collect();
         assert_eq!(on_after, on_before, "the carry-over switched an agent");
     }
@@ -2237,81 +1987,65 @@ mod retire_cases {
         (dir, home)
     }
 
-    /// While Cursor's opt-in is unanswered its entries stay, so a "yes"
-    /// does not churn the file; Claude's go regardless.
+    /// Cursor is retired like every other agent, whatever the keys say
+    /// (DL-38): the file Roost created goes, backed up first, and an
+    /// unanswered key stays unanswered.
     #[test]
-    fn an_unanswered_key_keeps_cursor_and_retires_the_rest() {
-        let (_dir, home) = cursor_home(None);
-        let cursor_before = std::fs::read(cursor::hooks_path(&home)).unwrap();
-        let outcome = retire_now(&home);
-        assert_eq!(outcome.retired, [Agent::Claude]);
-        assert_eq!(
-            std::fs::read(cursor::hooks_path(&home)).unwrap(),
-            cursor_before
-        );
-        assert!(!retire::load(&home).unwrap().contains_key("cursor"));
-        assert_eq!(
-            key_line(&home, "agent-integration"),
+    fn cursor_is_retired_whatever_the_key_says() {
+        for key in [
             None,
-            "an answer was invented"
-        );
+            Some("agent-integration = cursor"),
+            Some("agent-hooks = cursor"),
+        ] {
+            let (_dir, home) = cursor_home(key);
+            let wired = std::fs::read(cursor::hooks_path(&home)).unwrap();
+            let outcome = retire_now(&home);
+            assert_eq!(outcome.retired, [Agent::Claude, Agent::Cursor], "{key:?}");
+            assert!(!cursor::hooks_path(&home).exists(), "{key:?}");
+            let tombstones = retire::load(&home).unwrap();
+            assert!(tombstones["cursor"].finished(), "{key:?}");
+            let backups = &tombstones["cursor"].backups;
+            assert_eq!(backups.len(), 1, "{key:?}");
+            assert_eq!(std::fs::read(&backups[0]).unwrap(), wired, "{key:?}");
+            if key.is_none() {
+                assert_eq!(
+                    key_line(&home, "agent-integration"),
+                    None,
+                    "an answer was invented"
+                );
+            }
+        }
     }
 
-    /// A Cursor the user switched off is retired like any other, flat
-    /// shape and all, and the lone `version` it leaves goes with the file.
+    /// The carry-over spells an answered `agent-hooks` as switches, Cursor
+    /// dropped, unless `agent-integration` already answers; either way the
+    /// shadow becomes `off`.
     #[test]
-    fn cursor_switched_off_is_retired() {
-        let (_dir, home) = cursor_home(Some("agent-integration = -claude"));
-        let outcome = retire_now(&home);
-        assert_eq!(outcome.retired, [Agent::Claude, Agent::Cursor]);
-        assert!(!cursor::hooks_path(&home).exists());
-    }
-
-    /// `agent uninstall cursor` takes Cursor's switch off with its entry,
-    /// so the next start does not wire it back; every other answer, and a
-    /// name this build cannot resolve, stays.
-    #[test]
-    fn an_uninstall_switches_cursor_off_for_the_next_start() {
-        for (key, after) in [
-            (
-                "agent-integration = cursor, -opencode, gemini",
-                "-opencode, gemini, -cursor",
-            ),
+    fn the_carry_over_turns_the_shadow_off() {
+        for (key, integration) in [
+            ("agent-hooks = cursor", "-claude, -codex, -grok, -opencode"),
             (
                 "agent-hooks = claude, cursor",
-                "claude, -codex, -grok, -opencode, -cursor",
+                "claude, -codex, -grok, -opencode",
+            ),
+            (
+                "agent-integration = -opencode\nagent-hooks = cursor",
+                "-opencode",
             ),
         ] {
             let (_dir, home) = cursor_home(Some(key));
             retire_now(&home);
-            assert!(cursor::hooks_path(&home).exists(), "{key}");
-
-            ensure::uninstall(&home, &[Agent::Cursor], Guard::PERMITTED).unwrap();
-            assert!(!cursor::hooks_path(&home).exists(), "{key}");
             assert_eq!(
                 key_line(&home, "agent-integration").as_deref(),
-                Some(after),
+                Some(integration),
                 "{key}"
             );
-
-            retire_now(&home);
-            ensure::ensure(&home, "local", Guard::PERMITTED).unwrap();
-            assert!(
-                !cursor::hooks_path(&home).exists(),
-                "{key}: the next start wired Cursor again"
+            assert_eq!(
+                key_line(&home, "agent-hooks").as_deref(),
+                Some("off"),
+                "{key}"
             );
         }
-    }
-
-    /// An uninstall of an agent with no file leaves its switch alone, and
-    /// one of a Cursor already off writes no switch.
-    #[test]
-    fn an_uninstall_leaves_every_other_switch_alone() {
-        let (_dir, home) = cursor_home(Some("agent-integration = -opencode"));
-        retire_now(&home);
-        let before = key_line(&home, "agent-integration");
-        ensure::uninstall(&home, &[Agent::Claude, Agent::Cursor], Guard::PERMITTED).unwrap();
-        assert_eq!(key_line(&home, "agent-integration"), before);
     }
 
     /// `agent-hooks = off` with exact entries on disk: retired, and the
@@ -2356,10 +2090,9 @@ mod retire_cases {
 
     /// The card's Apply and `agent set` say which agents are on in
     /// `agent-integration`, which is what the tab environment reads, and
-    /// narrow `agent-hooks` to the file agents, so neither this build's
-    /// ensure nor an older one wires Claude by file again.
+    /// keep `agent-hooks` at `off`, so no older build wires a file again.
     #[test]
-    fn set_hooks_writes_the_switches_and_the_file_shadow() {
+    fn set_hooks_writes_the_switches_and_an_off_shadow() {
         let (_dir, home) = cursor_home(Some("agent-integration = -opencode"));
         retire_now(&home);
         let read = |home: &Home| {
@@ -2374,7 +2107,6 @@ mod retire_cases {
         ensure::set_hooks(
             &home,
             &allow(&[Agent::Claude, Agent::Opencode]),
-            "local",
             Guard::PERMITTED,
         )
         .unwrap();
@@ -2384,14 +2116,14 @@ mod retire_cases {
         ensure::set_hooks(
             &home,
             &allow(&[Agent::Codex, Agent::Cursor]),
-            "local",
             Guard::PERMITTED,
         )
         .unwrap();
-        assert_eq!(read(&home), [Agent::Codex, Agent::Cursor]);
-        assert_eq!(key_line(&home, "agent-hooks").as_deref(), Some("cursor"));
+        assert_eq!(read(&home), [Agent::Codex]);
+        assert_eq!(key_line(&home, "agent-hooks").as_deref(), Some("off"));
+        assert!(!cursor::hooks_path(&home).exists());
 
-        ensure::set_hooks(&home, &ensure::Mode::Off, "local", Guard::PERMITTED).unwrap();
+        ensure::set_hooks(&home, &ensure::Mode::Off, Guard::PERMITTED).unwrap();
         assert!(read(&home).is_empty());
         assert_eq!(key_line(&home, "agent-integration").as_deref(), Some("off"));
     }
@@ -2493,12 +2225,9 @@ mod retire_cases {
         assert!(last.contains("opus-4"), "{last}");
     }
 
-    /// Finding: the automatic wiring paths put back what the retire took
-    /// out. After a retire on a fresh home, nothing the consent dialog,
-    /// a host raise or the startup ensure does writes a non-file agent's
-    /// file, whatever the key names.
+    /// After a retire, switching agents on writes no agent's file.
     #[test]
-    fn nothing_automatic_rewires_a_retired_agent() {
+    fn switching_on_never_rewires_a_retired_agent() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::rooted(dir.path());
         let settings = write_claude(&home, vec![]);
@@ -2506,22 +2235,7 @@ mod retire_cases {
         retire_now(&home);
         let before = user_files(dir.path());
 
-        let set = ensure::set_hooks(
-            &home,
-            &allow(&[Agent::Claude, Agent::Codex]),
-            "local",
-            Guard::PERMITTED,
-        )
-        .unwrap();
-        assert!(set.wired.is_empty(), "{:?}", set.wired);
-        let raised = ensure::raise(&home, &[Agent::Claude], "mbp", Guard::PERMITTED).unwrap();
-        assert!(raised.wired.is_empty() && raised.unnoticed.is_empty());
-        assert!(raised
-            .skipped
-            .iter()
-            .any(|s| s.agent == Agent::Claude && s.reason == SkipReason::NoFileNeeded));
-        let started = ensure::ensure(&home, "local", Guard::PERMITTED).unwrap();
-        assert!(started.wired.is_empty(), "{:?}", started.wired);
+        ensure::set_hooks(&home, &all(), Guard::PERMITTED).unwrap();
 
         assert_eq!(user_files(dir.path()), before, "{}", claude_text(&home));
         assert!(!std::fs::read_to_string(settings)
@@ -2566,33 +2280,8 @@ mod retire_cases {
             .unwrap()
             .count();
         assert_eq!(backups, 1);
-        ensure::ensure(&home, "local", Guard::PERMITTED).unwrap();
         assert_eq!(std::fs::read(&settings).unwrap(), cleaned);
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    /// Finding: Cursor turned back on writes its entries on purpose;
-    /// that is not an entry that came back, and its next "off" is
-    /// retired again.
-    #[test]
-    fn cursor_turned_back_on_is_not_came_back() {
-        let (_dir, home) = cursor_home(Some("agent-integration = -claude"));
-        retire_now(&home);
-        assert!(retire::load(&home).unwrap()["cursor"].finished());
-
-        std::fs::write(home.config_path(), "agent-integration = cursor\n").unwrap();
-        ensure::install(&home, &[Agent::Cursor], "local", Guard::PERMITTED).unwrap();
-        std::fs::write(home.config_path(), "agent-integration = cursor\n").unwrap();
-        let tombstones = retire::load(&home).unwrap();
-        assert!(!retire::came_back(&home, Agent::Cursor, &tombstones));
-        let status = ensure::status(&home, &all()).unwrap();
-        assert!(!row(&status, Agent::Cursor).came_back);
-
-        retire_now(&home);
-        assert!(!retire::load(&home).unwrap().contains_key("cursor"));
-        std::fs::write(home.config_path(), "agent-integration = -cursor\n").unwrap();
-        assert_eq!(retire_now(&home).retired, [Agent::Cursor]);
-        assert!(!cursor::hooks_path(&home).exists());
     }
 
     #[test]

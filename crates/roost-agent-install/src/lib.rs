@@ -1,9 +1,10 @@
 //! Writes Roost's hook entries into the agents' own config files — and
 //! takes them out again, to the byte.
 //!
-//! Five agents, five config formats, one contract. `roostctl`, the iced
-//! UI and `roost-session` all come in through [`ensure`], [`reconcile`]
-//! or [`raise`]; what lands on disk is one entry per hook event,
+//! Five agents, five config formats, one contract. Since DL-38 nothing
+//! writes these entries on its own: the [`retire`] takes out what an
+//! older release wrote, and [`install`] / [`uninstall`] are the explicit
+//! verbs that remain. What lands on disk is one entry per hook event,
 //! pointing at `$ROOST_AGENT_HOOK`, identical on every machine (see
 //! [`command`]).
 //!
@@ -107,14 +108,13 @@ mod acceptance;
 pub use codex::{trust_entries, TrustEntry};
 pub use command::{installed_command, is_roost_command, owned_commands, INTEGRATION_VERSION};
 pub use ensure::{
-    agent_names, ensure, install, keys_for, plan, raise, reconcile, reconcile_file_agents,
-    resolve_names, set_hooks, status, Mode, Outcome, Status, FILE_AGENTS,
+    agent_names, install, plan, resolve_names, set_hooks, status, Mode, Outcome, Status,
 };
 pub use error::{AgentError, AgentSkip, AgentWarning, InstallError, SkipReason, Warning};
 pub use home::Home;
 pub use plan::{apply, Applied, FileEdit, Guard, InstallPlan, Intent};
 pub use retire::{retire, RetireOutcome, RETIRE_VERSION};
-pub use roost_agent::ALL_AGENTS;
+pub use roost_agent::{every_agent, ALL_AGENTS, RETIRED_AGENTS};
 pub use state::mark_noticed;
 
 /// The lock every writer here runs under, and what [`Home::config_lock`]
@@ -129,30 +129,31 @@ pub use ensure::uninstall;
 /// How this build connects an agent to Roost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
-    /// Roost's entries in the agent's own config file ([`FILE_AGENTS`]).
-    File,
     /// A plugin named in the tab environment; nothing is written.
     Env,
     /// The agent reports its own status over OSC 7501.
     Osc7501,
+    /// Not connected any more ([`RETIRED_AGENTS`]): the retire takes out
+    /// what an older release wrote, and nothing else happens.
+    Retired,
 }
 
 impl Delivery {
     pub fn of(agent: roost_agent::Agent) -> Delivery {
         use roost_agent::Agent;
         match agent {
-            Agent::Cursor => Delivery::File,
             Agent::Claude | Agent::Opencode => Delivery::Env,
             Agent::Codex | Agent::Grok => Delivery::Osc7501,
+            Agent::Cursor => Delivery::Retired,
         }
     }
 
     /// What `agent status --json` and `app.dialog_dump` say.
     pub fn as_str(self) -> &'static str {
         match self {
-            Delivery::File => "file",
             Delivery::Env => "env",
             Delivery::Osc7501 => "7501",
+            Delivery::Retired => "retired",
         }
     }
 }
@@ -203,26 +204,27 @@ mod tests {
     use super::*;
     use roost_agent::Agent;
 
-    /// Every agent has somewhere to write. A variant added to
-    /// `roost_agent::Agent` without a writer here would otherwise be a
+    /// Every agent has somewhere to write, retired ones included: the
+    /// retire and an explicit uninstall need their files. A variant added
+    /// to `roost_agent::Agent` without a writer here would otherwise be a
     /// silent no-op that looks like a working install.
     #[test]
     fn every_agent_has_files_and_a_command() {
         let home = Home::rooted("/home/u");
-        for agent in ALL_AGENTS {
+        for agent in every_agent() {
             assert!(!owned_files(&home, agent).is_empty(), "{}", agent.source());
             assert!(!installed_command(agent).is_empty(), "{}", agent.source());
         }
-        assert_eq!(ALL_AGENTS.len(), 5);
+        assert_eq!(every_agent().count(), 5);
     }
 
-    /// The file agents are exactly the agents delivered by file.
+    /// The retired agents are exactly the agents delivered as retired.
     #[test]
-    fn delivery_by_file_is_the_file_agents() {
-        for agent in ALL_AGENTS {
+    fn delivery_retired_is_the_retired_agents() {
+        for agent in every_agent() {
             assert_eq!(
-                Delivery::of(agent) == Delivery::File,
-                FILE_AGENTS.contains(&agent),
+                Delivery::of(agent) == Delivery::Retired,
+                RETIRED_AGENTS.contains(&agent),
                 "{}",
                 agent.source()
             );
@@ -232,7 +234,7 @@ mod tests {
     /// The inventory here and the adapters' one are the same list.
     #[test]
     fn the_agent_list_matches_the_adapter_crate() {
-        for agent in ALL_AGENTS {
+        for agent in every_agent() {
             assert_eq!(Agent::parse(agent.source()), Some(agent));
         }
     }

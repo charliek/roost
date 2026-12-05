@@ -39,14 +39,13 @@ derived from it. `validate_runtime_dir` rejects a socket directory with
 a symlinked component, and both `/tmp` (Linux) and `$TMPDIR`
 (`/var/folders/...` on macOS) reach the real path through one.
 
-`HOME` alone is not the whole story once a client can send
-`session.set_agent_hooks`: the four relocatable agent config directories
+`HOME` alone is not the whole story once a session runs the agent
+retire at its start: the four relocatable agent config directories
 (cursor follows `HOME`) can each be named by an absolute path in the
-environment, so they are stripped
-from every launch here and `SessionEnv.jail_agents()` re-points them
-inside the profile's root. A test that wants a session to write hook
-entries calls it, and from then on every launch asserts the jail before
-spawning (plan 046 §3.9).
+environment, so they are stripped from every launch here and
+`SessionEnv.jail_agents()` re-points them inside the profile's root. A
+test that lets a session touch agent files calls it, and from then on
+every launch asserts the jail before spawning (plan 046 §3.9).
 
 The socket directory's *parent* is pre-created here rather than left to
 the daemon: `validate_runtime_dir` creates only the leaf (non-recursive,
@@ -165,11 +164,10 @@ _SANITIZE = (
     # The agent config directories (plan 046 §3.9). `HOME` below is
     # already inside the fixture's root, so a default `~/.claude` cannot
     # escape — but each of these can name an ABSOLUTE path outside it,
-    # and `session.set_agent_hooks` is an op a client can send to any
-    # session this module starts. Stripped so the jail is complete, then
-    # re-set by `jail_agents` — which is also where `ROOST_CONFIG` above
-    # comes back, now that a raise writes `agent-hooks` into a file that
-    # variable can relocate (plan 064 §3.3).
+    # and a session's startup retire can rewrite an agent file. Stripped
+    # so the jail is complete, then re-set by `jail_agents` — which is
+    # also where `ROOST_CONFIG` above comes back, since the retire writes
+    # `config.conf` and that variable can relocate it.
     *agent_jail.AGENT_CONFIG_DIR_ENV.values(),
     # The opener set and `HERDR_ENV` (plan 085 D9). A daemon's environment
     # is its tabs' baseline and its starter opener, so a value inherited from
@@ -489,8 +487,8 @@ class SessionEnv:
     # -- the agent-hooks jail ---------------------------------------------
     def jail_agents(self, **options) -> "agent_jail.Jail":
         """Point this session's relocatable agent config directories — and its
-        `config.conf` — inside its own root, so `session.set_agent_hooks`
-        cannot reach a real dotfile (plan 046 §3.9, plan 064 §3.3).
+        `config.conf` — inside its own root, so the session's retire cannot
+        reach a real dotfile (plan 046 §3.9).
 
         The same `Jail` `test_agent_hooks.py` uses, rooted at this
         profile's root — which is where `HOME` already lives, so the
@@ -500,7 +498,7 @@ class SessionEnv:
         what makes the fence an assertion rather than a convention.
 
         `options` reach `Jail` — `agent_hooks=` seeds the host's own
-        starting key, which is what a raise unions into.
+        legacy key, which its retire carries over at start.
         """
         jail = agent_jail.Jail(self.root, **options)
         assert str(jail.home) == self.env["HOME"], (

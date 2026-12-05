@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use roost_agent::{Agent, ALL_AGENTS};
+use roost_agent::Agent;
 use roost_ipc::LocalBackendMode;
 use roost_vt::OptionAsAlt;
 
@@ -241,7 +241,7 @@ const RESERVED_WORDS: [&str; 7] = ["off", "false", "no", "auto", "on", "true", "
 /// two-state `Auto`/`Off`).
 ///
 /// * `Allow { agents, unknown }` — the agents the user has explicitly
-///   consented to, canonical names in [`ALL_AGENTS`] order, plus every
+///   consented to, canonical names in [`roost_agent::every_agent`] order, plus every
 ///   token in the key this build has no [`Agent`] for. Every present
 ///   agent not listed is left alone; nothing is ever removed just for
 ///   being absent from the list.
@@ -283,7 +283,7 @@ pub enum AgentHooks {
 impl AgentHooks {
     /// An allow-list a caller built itself — a dialog, a wire list, a
     /// test — normalised exactly as [`AgentHooks::parse`] normalises the
-    /// same names: the known ones in [`ALL_AGENTS`] order, anything else
+    /// same names: the known ones in [`roost_agent::every_agent`] order, anything else
     /// lower-cased into `unknown`.
     ///
     /// Canonical *here*, and not only in [`AgentHooks::to_config_value`],
@@ -335,7 +335,7 @@ impl AgentHooks {
     ///
     /// The value is split on `,` and lowercased; each token
     /// [`Agent::parse`] answers is kept (order-independent, reordered
-    /// into [`ALL_AGENTS`] order on the way out, duplicates collapsed).
+    /// into [`roost_agent::every_agent`] order on the way out, duplicates collapsed).
     /// `off`/`false`/`no` as the *entire* single-token value means
     /// `Off`. A reserved word ([`RESERVED_WORDS`]) anywhere else in the
     /// value — alone as one of the retired spellings, or beside a name —
@@ -407,7 +407,7 @@ impl AgentHooks {
     }
 
     /// The `config.conf` value for this state: the known names in
-    /// [`ALL_AGENTS`] order, then every unknown token verbatim. `Ask`
+    /// [`roost_agent::every_agent`] order, then every unknown token verbatim. `Ask`
     /// has none: it is the *absence* of a decision, not a value — it is
     /// never written until the user answers the consent dialog.
     pub fn to_config_value(&self) -> Option<String> {
@@ -428,11 +428,10 @@ impl AgentHooks {
     }
 }
 
-/// `agents` as canonical names in [`ALL_AGENTS`] order, duplicates
+/// `agents` as canonical names in [`roost_agent::every_agent`] order, duplicates
 /// collapsed.
 fn ordered_names(agents: &[Agent]) -> Vec<String> {
-    ALL_AGENTS
-        .into_iter()
+    roost_agent::every_agent()
         .filter(|agent| agents.contains(agent))
         .map(|agent| agent.source().to_string())
         .collect()
@@ -444,11 +443,11 @@ fn ordered_names(agents: &[Agent]) -> Vec<String> {
 /// The value records only **departures from the defaults**, so a later
 /// release's new agent takes its own default instead of being switched
 /// off by a list written before it existed: `-opencode` turns opencode
-/// off, `cursor` turns Cursor on, and an agent the value does not name
-/// keeps [`agent_default_on`]. `off` turns every agent off, as the
-/// whole value or as a token: `off, cursor` is every agent off but
-/// Cursor. A name this build does not know is kept, and allows nothing
-/// here.
+/// off, a bare name turns it back on, and an agent the value does not
+/// name is on. `off` turns every agent off, as the whole value or as a
+/// token: `off, claude` is every agent off but Claude. A name this build
+/// does not connect (an unknown one, or `cursor` since DL-38) is kept,
+/// and changes nothing here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentIntegration {
     Off,
@@ -498,26 +497,18 @@ fn is_off_word(token: &str) -> bool {
     matches!(token, "off" | "false" | "no" | "none")
 }
 
-/// An agent's state when nothing says otherwise: on for every agent Roost
-/// connects without touching the user's files, off for Cursor, which
-/// still needs its `hooks.json` written.
-pub fn agent_default_on(agent: Agent) -> bool {
-    agent != Agent::Cursor
-}
-
 /// Whether `agent` is on. `agent-integration` decides when present.
 /// Without it a legacy `agent-hooks` answer carries over exactly: `off`
 /// is every agent off, and a list is those agents on and the rest off,
 /// so a user who never allowed an agent is not connected to it by the
-/// upgrade. Neither key is the defaults.
+/// upgrade. Neither key is every agent on.
 pub fn agent_on(integration: Option<&AgentIntegration>, legacy: &AgentHooks, agent: Agent) -> bool {
-    let default = agent_default_on(agent);
     match integration {
-        Some(integration) => integration.says(agent).unwrap_or(default),
+        Some(integration) => integration.says(agent).unwrap_or(true),
         None => match legacy {
             AgentHooks::Off => false,
             AgentHooks::Allow { agents, .. } => agents.iter().any(|name| name == agent.source()),
-            AgentHooks::Ask => default,
+            AgentHooks::Ask => true,
         },
     }
 }
@@ -1509,6 +1500,7 @@ fn default_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roost_agent::ALL_AGENTS;
 
     #[test]
     fn link_modifier_unset_defaults_to_none() {
@@ -1934,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn with_neither_key_every_agent_but_cursor_is_on() {
+    fn with_neither_key_every_agent_is_on() {
         assert_eq!(on(""), ["claude", "codex", "grok", "opencode"]);
         assert_eq!(
             on("agent-integration =\nagent-hooks ="),
@@ -1949,8 +1941,13 @@ mod tests {
             ["claude", "codex", "grok"]
         );
         assert_eq!(
-            on("agent-integration = cursor, -Claude"),
-            ["codex", "grok", "cursor", "opencode"]
+            on("agent-integration = -Claude"),
+            ["codex", "grok", "opencode"]
+        );
+        // `cursor` is retired (DL-38): it names nothing Roost connects.
+        assert_eq!(
+            on("agent-integration = cursor"),
+            ["claude", "codex", "grok", "opencode"]
         );
         // The last token for a name wins; an unknown name changes nothing.
         assert_eq!(
@@ -1970,15 +1967,15 @@ mod tests {
     }
 
     /// `off` among other tokens is every agent off at that point, so
-    /// `off, cursor` is what it reads as, never the defaults plus Cursor.
+    /// `off, codex` is what it reads as, never the defaults plus Codex.
     #[test]
     fn agent_integration_off_as_a_token_starts_from_all_off() {
-        assert_eq!(on("agent-integration = off, cursor"), ["cursor"]);
+        assert_eq!(on("agent-integration = off, codex"), ["codex"]);
         assert_eq!(
             on("agent-integration = none, claude, -claude"),
             [] as [&str; 0]
         );
-        assert!(on("agent-integration = cursor, off").is_empty());
+        assert!(on("agent-integration = codex, off").is_empty());
         assert_eq!(
             on("agent-integration = -off"),
             ["claude", "codex", "grok", "opencode"]

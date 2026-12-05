@@ -2722,11 +2722,6 @@ impl App {
                             if let Err(error) = self.workspace.touch_host_connected(host) {
                                 tracing::debug!(%host, %error, "could not stamp last_connected");
                             }
-                            // On the edge where the queue is draining,
-                            // on every connect, with this client's
-                            // current config — see
-                            // `HostConnSet::wire_agent_hooks`.
-                            self.wire_host_agent_hooks(host);
                             // What this connect owed its landing (plan
                             // 063 §D12). Drained on the edge, so it is
                             // spent exactly once per connect.
@@ -2814,9 +2809,7 @@ impl App {
                     tracing::info!("signal requested a graceful quit");
                     self.exit_state.request();
                 }
-                EngineFeed::AgentHooks(result) => self.agent_hooks_ensured(result),
                 EngineFeed::AgentRetire(result) => self.agent_retired(result),
-                EngineFeed::HostAgentHooks(reply) => self.host_agent_hooks_set(*reply),
                 EngineFeed::AgentHooksSet(done) => self.agent_hooks_applied(*done),
                 EngineFeed::AgentHooksSurvey(survey) => self.agent_hooks_surveyed(*survey),
                 EngineFeed::AgentHooksApplyFailed(error) => self.set_status(error),
@@ -4204,8 +4197,8 @@ impl App {
                     // emit half: `Message::WindowFocus` runs
                     // `window_opened` first and `set_window_focus`
                     // second, and the once-per-process latches that hang
-                    // off `window_opened` (the agent-hooks startup
-                    // ensure, plan 064's consent card) exist precisely
+                    // off `window_opened` (the agent retire) exist
+                    // precisely
                     // because a focus change re-enters it. An op that
                     // skipped that half could not fail when a latch was
                     // removed, which is the same as not testing it.

@@ -1,38 +1,28 @@
-//! `roostctl agent` — wire Roost's hook entries into the supported
-//! agents' own config files, and take them out again.
+//! `roostctl agent` — the agent switches, the retire, and the explicit
+//! verbs that write or remove Roost's hook entries in an agent's own
+//! config file.
 //!
-//! Five verbs over `roost-agent-install`. Four of them never dial a UI:
-//! they read and write dotfiles, so they work with nothing running,
-//! which is exactly when a user reaches for them. `set --local` is the
-//! fifth and shares that property.
+//! Since DL-38 Roost connects no agent by a file, so nothing here wires
+//! on its own. `ensure` runs the once-per-version retire and nothing
+//! else; `set` writes the switches; `install` and `uninstall` are
+//! explicit, for an agent run outside Roost tabs or the legacy Cursor
+//! CLI. Every verb but a bare `set` works with nothing running.
 //!
-//! **`set` without `--local` is the one verb that does dial** ([`run_over_ipc`]).
-//! It puts `agent.set_hooks` to the running UI, which sets this
-//! machine's key *and* raises every connected non-localhost host in the
-//! same call — the half a `--local` write cannot do, because a host is
-//! reached through a connection only the UI holds.
+//! **`set` without `--local` dials** ([`run_over_ipc`]): it puts
+//! `agent.set_hooks` to the running UI, which writes the same keys and
+//! updates its card. `--local` writes this machine's `config.conf`
+//! directly. Neither reaches a host: each machine keeps its own switches.
 //!
-//! `ensure` here is the explicit reconcile — it wires what the key allows
-//! **and takes out what it does not**. `--startup` is the other shape,
-//! the one a UI launch runs: wire and refresh, remove nothing (plan 064
-//! §3.2), because a launch must not undo a hand edit. The iced UI runs
-//! that same `ensure` in process at launch.
-//!
-//! Every verb reads the config, and reads the **same** file and parser
-//! the UIs do (`roost-ui-model`), so `agent-hooks` means one thing on
-//! this machine rather than one thing per surface. `install`, `uninstall`
-//! and `set --local` are explicit instructions and *move the key* rather
-//! than ignoring it: `agent install codex` while the key says `off` wires
-//! codex and adds it to the list, so the next launch does not treat what
-//! the user just asked for as unconsented. `status` changes nothing at
-//! all.
+//! Every verb reads the **same** file and parser the UI does
+//! (`roost-ui-model`), so the keys mean one thing on this machine rather
+//! than one thing per surface. `status` changes nothing at all.
 
 use clap::Subcommand;
 use roost_agent::Agent;
 use roost_agent_install::tab_env::ClaudePolicy;
 use roost_agent_install::{
-    ensure, install, reconcile_file_agents, resolve_names, retire, set_hooks, status, uninstall,
-    AgentSkip, Delivery, Guard, Home, Mode, Outcome, RetireOutcome, Status, ALL_AGENTS,
+    every_agent, install, resolve_names, retire, set_hooks, status, uninstall, AgentSkip, Delivery,
+    Guard, Home, Mode, Outcome, RetireOutcome, Status, ALL_AGENTS, RETIRED_AGENTS,
 };
 use roost_ipc::messages::{
     ops, AgentHooksOutcome, AgentSetHooksAgents, AgentSetHooksHostOutcome, AgentSetHooksParams,
@@ -48,57 +38,52 @@ const BY: &str = "local";
 
 #[derive(Subcommand, Debug)]
 pub enum AgentCmd {
-    /// Bring this machine in line with `agent-hooks` in `config.conf`:
-    /// wire and refresh what it names, and take Roost's entries out of
-    /// what it does not. Safe to run any number of times, and a run with
-    /// nothing to do writes nothing.
+    /// Run the retire if it is due: take out the hook entries an older
+    /// Roost wrote into the agents' own config files, once, keeping a
+    /// backup. Safe to run any number of times; a run with nothing to do
+    /// writes nothing.
     Ensure {
-        /// Wire and refresh what `agent-hooks` names, and remove
-        /// nothing. What a UI runs at launch: a launch must never undo a
-        /// hook somebody added by hand, and it must never act on a key
-        /// that changed while the app was closed (plan 064 §3.2).
-        #[arg(long, default_value_t = false)]
+        /// Accepted for scripts written for an older Roost, where it
+        /// meant "the launch-time ensure"; it changes nothing now.
+        #[arg(long, default_value_t = false, hide = true)]
         startup: bool,
     },
-    /// Set `agent-hooks` to exactly this list (or `off`), then bring
-    /// this machine's files in line with it — the explicit answer to
-    /// the consent dialog's question, from a terminal.
+    /// Set which agents Roost connects (`agent-integration`) to exactly
+    /// this list, or `off`.
     ///
-    /// By default this dials the running UI, which sets the key here and
-    /// raises every connected non-localhost host to at least the same
-    /// list in the same call. `--local` writes this machine's
-    /// `config.conf` directly instead, under the install lock and with
-    /// nothing running — and reaches no host at all, so a connected one
-    /// does not learn about the change until it connects again.
+    /// By default this dials the running UI, which writes the keys and
+    /// updates its Agent Integration card. `--local` writes this
+    /// machine's `config.conf` directly instead, with nothing running.
+    /// A host keeps its own switches either way.
     Set {
         /// A comma list of agent names (`claude`, `codex`, `grok`,
-        /// `cursor`, `opencode`), or the literal `off`. `ask`/`auto` are
-        /// not accepted: this verb answers the consent question, and
-        /// "unanswered" is not an answer to give it.
+        /// `opencode`), or the literal `off`. `ask`/`auto` are not
+        /// accepted: "unanswered" is not an answer to give this verb.
         spec: String,
-        /// Write this machine's `agent-hooks` key directly instead of
-        /// dialing the running UI. No host is told.
+        /// Write this machine's `config.conf` directly instead of
+        /// dialing the running UI.
         #[arg(long, default_value_t = false)]
         local: bool,
     },
-    /// Wire one agent, or all of them, and add it to `agent-hooks`.
-    /// Explicit wins: this works even when the key says `off`.
+    /// Write one agent's hook entries into its own config file anyway:
+    /// for an agent run outside Roost tabs, or the legacy Cursor CLI
+    /// (`cursor-agent update --channel cursor`), which only a hooks file
+    /// reaches. Inside a Roost tab Claude Code then reports twice.
     Install {
-        /// `claude`, `codex`, `grok`, `cursor`, or `opencode`.
+        /// `claude`, `codex`, `grok`, `opencode`, or `cursor`.
         agent: Option<String>,
-        /// Every supported agent, instead of one named.
+        /// Every agent Roost connects (not Cursor), instead of one named.
         #[arg(long, default_value_t = false)]
         all: bool,
     },
-    /// Remove Roost's entries from one agent, or all of them, and take
-    /// it back out of `agent-hooks` (`--all` writes `off`); Cursor is
-    /// switched off in `agent-integration` too. Only what Roost wrote
-    /// comes out — a hook you wrote that happens to mention
-    /// `$ROOST_AGENT_HOOK` stays exactly where it is.
+    /// Remove Roost's entries from one agent, or all of them. Only what
+    /// Roost wrote comes out — a hook you wrote that happens to mention
+    /// `$ROOST_AGENT_HOOK` stays exactly where it is. The switches are
+    /// left alone.
     Uninstall {
-        /// `claude`, `codex`, `grok`, `cursor`, or `opencode`.
+        /// `claude`, `codex`, `grok`, `opencode`, or `cursor`.
         agent: Option<String>,
-        /// Every supported agent, instead of one named.
+        /// Every agent, Cursor included, instead of one named.
         #[arg(long, default_value_t = false)]
         all: bool,
     },
@@ -115,21 +100,26 @@ pub fn run(cmd: &AgentCmd, json: bool) -> Result<i32, CliError> {
     let guard = Guard::from_env();
 
     match cmd {
-        AgentCmd::Ensure { startup } => {
-            // The retire first: it narrows `agent-hooks` to the agents
-            // still delivered by file, which is what the ensure below
-            // reads. It is the strict, once-per-version removal; the
-            // reconcile after it touches only the file agents. It waits,
-            // as the UI's does, while the local tabs run on a
-            // `roost-session` that may be an older build still needing
-            // the entries; a v4 session retires at its own start.
+        AgentCmd::Ensure { startup: _ } => {
+            // The retire waits, as the UI's does, while the local tabs
+            // run on a `roost-session` that may be an older build still
+            // needing the entries; a v4 session retires at its own start.
             let defer = RoostConfig::load_default().local_backend == LocalBackend::Session;
             let retired =
                 retire(&home, guard, defer).map_err(|e| CliError::Failed(format!("agent: {e}")))?;
-            if !json {
+            if json {
+                // The older shape, an ensure outcome beside the retire,
+                // kept so a script's decode does not break.
+                let mut body = outcome_json(&Outcome::default());
+                body["retire"] = retire_json(&retired);
+                outln!("{body}");
+            } else {
                 print_retire(&retired);
+                if retired.retired.is_empty() && retired.leftovers.is_empty() && !retired.deferred {
+                    outln!("nothing to do");
+                }
             }
-            ensure_after_retire(&home, guard, *startup, &retired, json)
+            Ok(i32::from(retire_failed(&retired)))
         }
         // Unreachable through `main`, which sends this shape to
         // [`run_over_ipc`]. Refused rather than written: the one thing a
@@ -140,24 +130,24 @@ pub fn run(cmd: &AgentCmd, json: bool) -> Result<i32, CliError> {
         )),
         AgentCmd::Set { spec, .. } => {
             let mode = parse_set_spec(spec).map_err(CliError::Usage)?;
-            let allow = matches!(mode, Mode::Allow(_));
-            let code = report(set_hooks(&home, &mode, BY, guard), json)?;
-            if allow {
-                let note = "a connected host will not see this until it connects again";
-                if json {
-                    eprintln!("{note}");
-                } else {
-                    outln!("{note}");
-                }
+            let wrote = set_hooks(&home, &mode, guard)
+                .map_err(|e| CliError::Failed(format!("agent: {e}")))?;
+            if json {
+                outln!("{}", outcome_json(&Outcome::default()));
+            } else if wrote {
+                outln!("config: {}", home.config_path().display());
+            } else {
+                outln!("nothing to do");
             }
-            Ok(code)
+            Ok(0)
         }
         AgentCmd::Install { agent, all } => {
-            let agents = targets(agent.as_deref(), *all)?;
+            let agents = targets(agent.as_deref(), *all, &ALL_AGENTS)?;
             report(install(&home, &agents, BY, guard), json)
         }
         AgentCmd::Uninstall { agent, all } => {
-            let agents = targets(agent.as_deref(), *all)?;
+            let every: Vec<Agent> = every_agent().collect();
+            let agents = targets(agent.as_deref(), *all, &every)?;
             let outcome = uninstall(&home, &agents, guard);
             // The legacy `claude-settings.json` this crate never
             // touches — it predates this crate — so `agent
@@ -189,62 +179,6 @@ pub fn run(cmd: &AgentCmd, json: bool) -> Result<i32, CliError> {
             Ok(0)
         }
     }
-}
-
-/// `agent ensure` after its retire: the file agents' ensure or
-/// reconcile, with the retire folded into the JSON outcome.
-fn ensure_after_retire(
-    home: &Home,
-    guard: Guard,
-    startup: bool,
-    retired: &RetireOutcome,
-    json: bool,
-) -> Result<i32, CliError> {
-    let outcome = match configured() {
-        // `--startup` passes no mode: `ensure` re-reads the key inside
-        // the lock. This read decides only whether there is an answer to
-        // act on at all — the key can be answered between its read and
-        // this process's write.
-        Some(_) if startup => ensure(home, BY, guard),
-        Some(mode) => reconcile_file_agents(home, &mode, BY, guard),
-        None => {
-            // `--json` is a machine contract, so the unconfigured path
-            // answers in the shape an ensure would (an empty outcome)
-            // and puts its one human sentence on stderr, rather than
-            // breaking a script's decode with prose.
-            let note = "agent-hooks is not configured; nothing was wired. Choose agents \
-                        in Roost (Agent Integration… in the command palette) or run `roostctl \
-                        agent set <list|off> --local`.";
-            if json {
-                let mut body = outcome_json(&Outcome::default());
-                body["retire"] = retire_json(retired);
-                outln!("{body}");
-                eprintln!("{note}");
-            } else {
-                outln!("{note}");
-            }
-            return Ok(i32::from(retire_failed(retired)));
-        }
-    };
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            // The retire has already run and may have changed files and
-            // made backups; a script still gets that record.
-            if json {
-                outln!("{}", serde_json::json!({ "retire": retire_json(retired) }));
-            }
-            return Err(CliError::Failed(format!("agent: {error}")));
-        }
-    };
-    if json {
-        let mut body = outcome_json(&outcome);
-        body["retire"] = retire_json(retired);
-        outln!("{body}");
-    } else {
-        print_outcome(&outcome);
-    }
-    Ok(i32::from(!outcome.is_clean() || retire_failed(retired)))
 }
 
 fn retire_failed(retired: &RetireOutcome) -> bool {
@@ -435,13 +369,6 @@ fn print_wire_outcome(outcome: &AgentHooksOutcome) {
     }
 }
 
-/// The resolved `agent-hooks` key — `None` when nobody has answered the
-/// consent dialog yet (plan 064), which `Ensure` reports rather than
-/// wiring or unwiring anything.
-fn configured() -> Option<Mode> {
-    Mode::from_config(&RoostConfig::load_default().agent_hooks)
-}
-
 /// The key as it stands, and what a *reader* resolves it to: unanswered
 /// means nothing is allowed yet, because reading is never a reason to
 /// guess at a consent nobody gave.
@@ -489,6 +416,14 @@ fn parse_set_spec(spec: &str) -> Result<Mode, String> {
             roost_agent_install::agent_names()
         ));
     }
+    if let Some(retired) = agents.iter().find(|agent| RETIRED_AGENTS.contains(agent)) {
+        return Err(format!(
+            "{} is no longer connected: its CLI is Grok Build now, which Roost hears as \
+             `grok` ({})",
+            retired.source(),
+            roost_agent_install::agent_names()
+        ));
+    }
     if agents.is_empty() {
         return Err(format!(
             "name at least one agent ({}), or pass `off`",
@@ -498,7 +433,8 @@ fn parse_set_spec(spec: &str) -> Result<Mode, String> {
     Ok(Mode::Allow(agents))
 }
 
-fn targets(agent: Option<&str>, all: bool) -> Result<Vec<Agent>, CliError> {
+/// The agents a verb acts on: the one named, or `every` for `--all`.
+fn targets(agent: Option<&str>, all: bool, every: &[Agent]) -> Result<Vec<Agent>, CliError> {
     match (agent, all) {
         (Some(_), true) => Err(CliError::Usage(
             "agent: pass an agent name or --all, not both".into(),
@@ -507,7 +443,7 @@ fn targets(agent: Option<&str>, all: bool) -> Result<Vec<Agent>, CliError> {
             "agent: name an agent ({}) or pass --all",
             roost_agent_install::agent_names()
         ))),
-        (None, true) => Ok(ALL_AGENTS.to_vec()),
+        (None, true) => Ok(every.to_vec()),
         (Some(name), false) => Agent::parse(name)
             .map(|agent| vec![agent])
             .ok_or_else(|| CliError::Usage(format!("agent: unknown agent: {name}"))),
@@ -688,13 +624,13 @@ fn print_status(rows: &[Status], unknown: &[String], policy: Option<&ClaudePolic
     }
 }
 
-/// How an agent with no file is connected, in a sentence doctor and
-/// `agent status` share.
+/// How an agent is connected, in a sentence doctor and `agent status`
+/// share.
 pub(crate) fn delivery_phrase(delivery: Delivery) -> &'static str {
     match delivery {
         Delivery::Env => "connected through the tab environment",
         Delivery::Osc7501 => "reports over OSC 7501",
-        Delivery::File => "connected by its own config file",
+        Delivery::Retired => "no longer connected (its CLI is Grok Build now)",
     }
 }
 
@@ -702,61 +638,38 @@ pub(crate) fn delivery_phrase(delivery: Delivery) -> &'static str {
 /// `none` while it is switched off or Claude's sideload policy keeps the
 /// plugin out.
 fn live_delivery(row: &Status, claude_blocked: bool) -> &'static str {
+    let delivery = Delivery::of(row.agent);
+    if delivery == Delivery::Retired {
+        return delivery.as_str();
+    }
     if !row.on || (row.agent == Agent::Claude && claude_blocked) {
         return "none";
     }
-    Delivery::of(row.agent).as_str()
+    delivery.as_str()
 }
 
-/// Three independent facts per row, in the order that reads: is the
-/// agent here, may Roost touch it, and what is actually wired.
-///
-/// `wired` is the state record's claim and `entries_on_disk` is the
-/// agent's own files; they can disagree, and saying which is which is
-/// the difference between a status line and a guess.
+/// Is the agent here, how is it connected, and is any file entry of
+/// Roost's still in its config.
 fn status_line(row: &Status, claude_blocked: bool) -> String {
     if !row.present {
         return "not installed".to_string();
     }
     let delivery = Delivery::of(row.agent);
-    if delivery != Delivery::File {
-        let mut line = if !row.on && delivery == Delivery::Osc7501 {
-            "present, switched off, still reports over OSC 7501".to_string()
-        } else if !row.on {
-            "present, switched off".to_string()
-        } else if row.agent == Agent::Claude && claude_blocked {
-            "present, skipped: your organization's Claude policy blocks plugin folders".to_string()
-        } else {
-            format!("present, {}, nothing written", delivery_phrase(delivery))
-        };
-        if row.entries_on_disk {
-            line.push_str(", old Roost file entries still in place");
-        }
-        return line;
-    }
-    let allowed = if row.allowed {
-        "allowed"
+    let mut line = if delivery == Delivery::Retired {
+        format!("present, {}", delivery_phrase(delivery))
+    } else if !row.on && delivery == Delivery::Osc7501 {
+        "present, switched off, still reports over OSC 7501".to_string()
+    } else if !row.on {
+        "present, switched off".to_string()
+    } else if row.agent == Agent::Claude && claude_blocked {
+        "present, skipped: your organization's Claude policy blocks plugin folders".to_string()
     } else {
-        "not allowed"
+        format!("present, {}, nothing written", delivery_phrase(delivery))
     };
-    let mut clauses = vec!["present".to_string(), allowed.to_string()];
-    // Nothing wired and nothing claimed adds no third clause: "present"
-    // has already said it.
-    match (row.entries_on_disk, row.wired, row.up_to_date) {
-        (false, None, _) => {}
-        (false, Some(version), _) => clauses.push(format!(
-            "record says wired@v{version}, nothing wired on disk"
-        )),
-        (true, None, _) => clauses.push("wired on disk, not in the state record".to_string()),
-        (true, Some(version), false) => clauses.push(format!("wired@v{version}, out of date")),
-        (true, Some(version), true) if version != roost_agent_install::INTEGRATION_VERSION => {
-            clauses.push(format!(
-                "wired and current on disk, record still says v{version}"
-            ))
-        }
-        (true, Some(version), true) => clauses.push(format!("wired@v{version}")),
+    if row.entries_on_disk {
+        line.push_str(", Roost file entries still in place");
     }
-    clauses.join(", ")
+    line
 }
 
 #[cfg(test)]
@@ -828,14 +741,22 @@ mod tests {
     /// to a guess about what the user meant.
     #[test]
     fn an_ambiguous_or_empty_target_is_refused() {
-        assert_eq!(targets(Some("codex"), false), Ok(vec![Agent::Codex]));
-        assert_eq!(targets(None, true), Ok(ALL_AGENTS.to_vec()));
+        assert_eq!(
+            targets(Some("codex"), false, &ALL_AGENTS),
+            Ok(vec![Agent::Codex])
+        );
+        assert_eq!(targets(None, true, &ALL_AGENTS), Ok(ALL_AGENTS.to_vec()));
+        // Cursor by name: the legacy CLI is still reachable explicitly.
+        assert_eq!(
+            targets(Some("cursor"), false, &ALL_AGENTS),
+            Ok(vec![Agent::Cursor])
+        );
         for (agent, all) in [
             (Some("codex"), true),
             (None, false),
             (Some("gemini"), false),
         ] {
-            let refused = targets(agent, all).expect_err("refused");
+            let refused = targets(agent, all, &ALL_AGENTS).expect_err("refused");
             assert_eq!(refused.exit_code(), 2, "{agent:?} {all}: {refused:?}");
             assert_eq!(refused.code(), "usage");
         }
@@ -862,6 +783,9 @@ mod tests {
         // verb can be told to *set*.
         assert!(parse_set_spec("ask").is_err());
         assert!(parse_set_spec("auto").is_err());
+        // A retired agent has no switch to set (DL-38).
+        let refused = parse_set_spec("claude,cursor").unwrap_err();
+        assert!(refused.contains("no longer connected"), "{refused}");
     }
 
     fn a_row(agent: Agent, allowed: bool) -> Status {
@@ -882,41 +806,25 @@ mod tests {
         }
     }
 
+    /// A retired agent says so, and whether Roost's old entries are
+    /// still in its file.
     #[test]
-    fn a_status_line_says_present_allowed_and_wired_separately() {
-        let version = roost_agent_install::INTEGRATION_VERSION;
+    fn a_retired_agents_status_line_says_it_is_no_longer_connected() {
+        let clean = Status {
+            entries_on_disk: false,
+            on: false,
+            ..a_row(Agent::Cursor, false)
+        };
         assert_eq!(
-            status_line(&a_row(Agent::Cursor, true), false),
-            format!("present, allowed, wired@v{version}")
+            status_line(&clean, false),
+            "present, no longer connected (its CLI is Grok Build now)"
         );
-        assert_eq!(
-            status_line(
-                &Status {
-                    entries_on_disk: false,
-                    wired: None,
-                    up_to_date: false,
-                    ..a_row(Agent::Cursor, false)
-                },
-                false
-            ),
-            "present, not allowed"
-        );
-        // The record-vs-disk disagreement is kept word for word.
-        assert_eq!(
-            status_line(
-                &Status {
-                    entries_on_disk: false,
-                    ..a_row(Agent::Cursor, true)
-                },
-                false
-            ),
-            format!("present, allowed, record says wired@v{version}, nothing wired on disk")
-        );
+        assert!(status_line(&a_row(Agent::Cursor, false), false).ends_with("still in place"));
         assert_eq!(
             status_line(
                 &Status {
                     present: false,
-                    ..a_row(Agent::Cursor, true)
+                    ..clean
                 },
                 false
             ),
@@ -960,7 +868,7 @@ mod tests {
         assert_eq!(live_delivery(&clean(Agent::Opencode), true), "env");
         assert_eq!(live_delivery(&off, false), "none");
         assert_eq!(live_delivery(&clean(Agent::Codex), false), "7501");
-        assert_eq!(live_delivery(&a_row(Agent::Cursor, true), false), "file");
+        assert_eq!(live_delivery(&a_row(Agent::Cursor, true), false), "retired");
     }
 
     #[test]

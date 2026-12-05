@@ -1,5 +1,10 @@
 //! Cursor hook adapter — plan 046 §3.1.
 //!
+//! Roost no longer connects Cursor (DL-38): its CLI became Grok Build,
+//! which reports over OSC 7501 and does not run these entries. This
+//! adapter serves the `~/.cursor/hooks.json` entries an older release
+//! wrote, until the retire removes them.
+//!
 //! # Verified hook contract
 //!
 //! Captured live against Cursor `2026.09.02-c22c1a3` on 2026-09-04

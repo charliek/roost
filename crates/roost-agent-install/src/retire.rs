@@ -3,9 +3,8 @@
 //!
 //! Claude and opencode now take Roost's hooks from the tab environment,
 //! and Codex and Grok report over OSC 7501, so their file entries are
-//! dead weight that doubles every event. Cursor is the one agent still
-//! delivered by file; its entries stay while it is on, and while its
-//! opt-in is unanswered.
+//! dead weight that doubles every event. Cursor is no longer connected
+//! at all (DL-38): its CLI became Grok Build, which does not run them.
 //!
 //! **Proof, not intent.** A handler goes only when its command is one
 //! Roost wrote, its keys and values are exactly what a release wrote
@@ -36,8 +35,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use roost_agent::{Agent, ALL_AGENTS};
-use roost_ui_model::config::{agent_default_on, AgentHooks, AgentSwitches, ConfigLock};
+use roost_agent::{every_agent, Agent, ALL_AGENTS};
+use roost_ui_model::config::{AgentHooks, AgentSwitches, ConfigLock};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AgentError, InstallError};
@@ -48,10 +47,10 @@ use crate::plan::{apply, FileEdit, Guard, InstallPlan, Intent};
 use crate::state;
 use crate::write::{self, PRIVATE_MODE};
 
-/// The integration version the retire runs for. The written entries'
-/// own shape ([`crate::INTEGRATION_VERSION`]) did not change, so a
-/// Cursor install stays current; this is the version that delivers
-/// every other agent without a file.
+/// The integration version the retire runs for: the version that
+/// delivers every agent without a file. Cursor joined it later (DL-38)
+/// without a bump, since it was never retired before, and a bump would
+/// retire every other agent a second time.
 pub const RETIRE_VERSION: u32 = 4;
 
 /// A file Claude rewrote between plan and rename is retried at the
@@ -189,16 +188,7 @@ fn save_json(path: &Path, value: &impl Serialize) -> Result<bool, InstallError> 
     Ok(true)
 }
 
-/// Whether this build still delivers `agent` by file, which is the only
-/// thing that makes its entries needed. Cursor's stay while it is on,
-/// and while nobody has answered its opt-in, so a "yes" does not churn
-/// the file.
-pub fn needed(agent: Agent, switches: &AgentSwitches) -> bool {
-    agent == Agent::Cursor && (switches.on(agent) || !answered(switches))
-}
-
-/// Whether the user has given any answer: either key set. Until then
-/// Cursor's opt-in is the one question still open.
+/// Whether the user has given any answer: either key set.
 pub fn answered(switches: &AgentSwitches) -> bool {
     switches.integration.is_some() || !matches!(switches.legacy, AgentHooks::Ask)
 }
@@ -364,13 +354,7 @@ fn retire_locked(
     let (mut record, _) = state::load(home)?;
     let mut outcome = RetireOutcome::default();
 
-    for agent in ALL_AGENTS {
-        if needed(agent, &switches) {
-            // A file agent turned back on: whatever it is turned off
-            // again, that is a new removal and is retired again.
-            outcome.wrote |= tombstones.remove(agent.source()).is_some();
-            continue;
-        }
+    for agent in every_agent() {
         let previous = tombstones.get(agent.source()).cloned();
         if previous.as_ref().is_some_and(Retired::finished) {
             continue;
@@ -500,8 +484,7 @@ pub fn switches(home: &Home) -> Result<AgentSwitches, InstallError> {
 }
 
 fn unnoticed(tombstones: &Tombstones) -> Vec<Agent> {
-    ALL_AGENTS
-        .into_iter()
+    every_agent()
         .filter(|agent| {
             tombstones
                 .get(agent.source())
@@ -526,12 +509,12 @@ pub fn mark_noticed(home: &Home, agents: &[Agent]) -> Result<bool, InstallError>
     save(home, &tombstones)
 }
 
-/// Write `agent-integration` from an answered `agent-hooks`, then narrow
-/// `agent-hooks` to the agents this build still delivers by file.
+/// Write `agent-integration` from an answered `agent-hooks`, then set
+/// `agent-hooks` to `off`.
 ///
-/// The narrowed key is a shadow for older builds and for this build's
-/// file `ensure`: both wire only what it lists, so neither puts back
-/// what the retire just took out. An unanswered key stays unanswered.
+/// `off` is a shadow for older builds, which wire only what that key
+/// lists: none of them puts back what the retire just took out. An
+/// unanswered key stays unanswered.
 fn carry_over(
     home: &Home,
     switches: &AgentSwitches,
@@ -551,16 +534,8 @@ fn carry_over(
         carried.wrote = true;
         carried.from_off = switches.legacy == AgentHooks::Off;
     }
-    let shadow = if switches.on(Agent::Cursor) {
-        AgentHooks::allow([Agent::Cursor.source()])
-    } else {
-        AgentHooks::Off
-    };
-    if switches.legacy != shadow {
-        let value = shadow
-            .to_config_value()
-            .expect("an allow-list or off always has a spelling");
-        set("agent-hooks", &value)?;
+    if switches.legacy != AgentHooks::Off {
+        set("agent-hooks", "off")?;
         carried.wrote = true;
     }
     Ok(carried)
@@ -573,20 +548,19 @@ struct CarriedOver {
 }
 
 /// An answered `agent-hooks` spelled as `agent-integration`: what it
-/// listed is on and every default-on agent it left out is off, so the
-/// carry-over changes nothing about which agents are on.
-pub(crate) fn integration_from(legacy: &AgentHooks) -> String {
+/// listed is on and every agent it left out is off, so the carry-over
+/// changes nothing about which agents are on.
+pub fn integration_from(legacy: &AgentHooks) -> String {
     let AgentHooks::Allow { agents, unknown } = legacy else {
         return "off".to_string();
     };
     let mut tokens: Vec<String> = ALL_AGENTS
         .into_iter()
-        .filter_map(|agent| {
-            let listed = agents.iter().any(|name| name == agent.source());
-            match (listed, agent_default_on(agent)) {
-                (true, _) => Some(agent.source().to_string()),
-                (false, true) => Some(format!("-{}", agent.source())),
-                (false, false) => None,
+        .map(|agent| {
+            if agents.iter().any(|name| name == agent.source()) {
+                agent.source().to_string()
+            } else {
+                format!("-{}", agent.source())
             }
         })
         .collect();
@@ -709,17 +683,13 @@ fn hex8(digest: &[u8; 32]) -> String {
 /// exact Roost entry again. Reported, never removed again at this
 /// version.
 ///
-/// Not an agent this build delivers by file again (Cursor turned back
-/// on wrote its entries on purpose), and not an exact copy the retire
-/// itself left as a `duplicate` or `shifted` leftover: that one is
-/// already reported, and no older Roost put it back.
+/// Not an exact copy the retire itself left as a `duplicate` or
+/// `shifted` leftover: that one is already reported, and no older Roost
+/// put it back.
 pub fn came_back(home: &Home, agent: Agent, tombstones: &Tombstones) -> bool {
     let Some(retired) = tombstones.get(agent.source()).filter(|t| t.finished()) else {
         return false;
     };
-    if needed(agent, &switches(home).unwrap_or_default()) {
-        return false;
-    }
     let left_here = |file: &str, event: &Option<String>| {
         retired.leftovers.iter().any(|l| {
             matches!(

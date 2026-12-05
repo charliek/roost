@@ -39,7 +39,7 @@ from agent_jail import Jail
 from client import scaled_timeout
 from util import roostctl_path, wait_shell_ready, wait_tab_attached
 
-# The fixed check-id inventory (plan §3.12): all 39 ids appear in every
+# The fixed check-id inventory (plan §3.12): every id appears in every
 # report, in every environment — a missing id is a bug, not a passing
 # check.
 EXPECTED_CHECK_IDS = {
@@ -79,10 +79,9 @@ EXPECTED_CHECK_IDS = {
     "agent.codex.owning",
     "agent.grok.wired",
     "agent.grok.owning",
-    "agent.cursor.wired",
-    "agent.cursor.owning",
     "agent.opencode.wired",
     "agent.opencode.owning",
+    "agent.cursor.wired",
     "session.old_path",
     "cli.on_path",
 }
@@ -263,13 +262,13 @@ def snapshot_home(home: Path) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# a. --json parses; schema_version + exit_code present; the 39 ids, unique
+# a. --json parses; schema_version + exit_code present; every id, unique
 # ---------------------------------------------------------------------------
 
 
 def test_json_shape_and_full_check_inventory():
     """`doctor --json` parses, carries `schema_version` and `exit_code`,
-    and its check ids are exactly the fixed 39-id inventory (plan §3.12),
+    and its check ids are exactly the fixed inventory (plan §3.12),
     each appearing once — regardless of environment, since this process
     is not inside a Roost tab and no `--socket` is given."""
     env = dict(os.environ)
@@ -375,7 +374,7 @@ def test_socket_env_alone_does_not_claim_a_roost_tab(roost, project, target):
 def test_socket_env_override_is_honored_and_report_is_complete(tmp_path, roost):
     """`ROOST_SOCKET` pointed at a path nothing is listening on: `ui.socket`
     is `fail`, the process exits 1 (matching the report), and doctor still
-    produces the full 39-check report — it never aborts partway through
+    produces the full report — it never aborts partway through
     (plan §8 bullet 3 / AC 1).
 
     The failure is driven through the **env var**, not `--socket`, and the
@@ -636,31 +635,29 @@ def test_agents_section_reports_wiring_and_trust(tmp_path):
     ("`roostctl doctor -v` in the e2e asserts the Agents section")."""
     jail = Jail(tmp_path)
     # An older Roost's install, then this build's ensure: the retire
-    # takes out every agent's entries but Cursor's, which is still
-    # delivered by file.
-    wired = _run_agent(jail, "install", "--all", "--json")
-    assert wired.returncode == 0, wired.stdout + wired.stderr
+    # takes out every agent's entries, Cursor's included.
+    for args in (("install", "--all", "--json"), ("install", "cursor")):
+        wired = _run_agent(jail, *args)
+        assert wired.returncode == 0, wired.stdout + wired.stderr
     assert checks_by_id(_run_doctor_in_jail(jail))["agent.codex.trust"]["status"] == "ok"
     retired = _run_agent(jail, "ensure", "--json")
     assert retired.returncode == 0, retired.stdout + retired.stderr
-    record = jail.read_record()
 
     report = _run_doctor_in_jail(jail)
     checks = checks_by_id(report)
 
-    for agent in ("claude", "codex", "grok", "cursor", "opencode"):
+    for agent in ("claude", "codex", "grok", "opencode", "cursor"):
         wired_check = checks[f"agent.{agent}.wired"]
         assert wired_check["status"] == "ok", wired_check
+        assert "old entries retired" in wired_check["detail"], wired_check
         if agent == "cursor":
-            # The version, not just the shape of it: `wired@v` matched a
-            # report that had lost track of which version was installed.
-            version = record[agent]["integration_version"]
-            assert wired_check["detail"] == f"wired@v{version}", wired_check
+            assert "no longer connected" in wired_check["detail"], wired_check
+            assert wired_check["title"] == "Cursor — retired", wired_check
+            assert "agent.cursor.owning" not in checks, "a retired agent owns no tab"
         else:
             assert "nothing written" in wired_check["detail"], wired_check
-            assert "old entries retired" in wired_check["detail"], wired_check
-        owning_check = checks[f"agent.{agent}.owning"]
-        assert owning_check["status"] == "skipped", owning_check
+            owning_check = checks[f"agent.{agent}.owning"]
+            assert owning_check["status"] == "skipped", owning_check
     assert checks["agent.claude.legacy_settings"]["status"] == "ok", checks[
         "agent.claude.legacy_settings"
     ]
@@ -669,8 +666,8 @@ def test_agents_section_reports_wiring_and_trust(tmp_path):
 def test_agents_section_names_present_but_unwired_agents(tmp_path):
     """`agent-hooks = off`: the jail still creates each agent's config
     directory, so every one of them is `present` — but nothing is
-    wired, and doctor says exactly that per agent. Cursor, the one
-    opt-in, is switched off rather than broken: `skipped`, not `warn`."""
+    wired, and doctor says exactly that per agent. Cursor is retired,
+    which with nothing of Roost's in its file is `ok`, not a warning."""
     jail = Jail(tmp_path, agent_hooks="off")
     quiet = _run_agent(jail, "ensure", "--json")
     assert quiet.returncode == 0, quiet.stdout + quiet.stderr
@@ -678,9 +675,9 @@ def test_agents_section_names_present_but_unwired_agents(tmp_path):
     report = _run_doctor_in_jail(jail)
     checks = checks_by_id(report)
     cursor = checks["agent.cursor.wired"]
-    assert cursor["status"] == "skipped", cursor
-    assert "switched off" in cursor["detail"], cursor
-    assert "agent install cursor" in cursor["detail"], cursor
+    assert cursor["status"] == "ok", cursor
+    assert "no longer connected" in cursor["detail"], cursor
+    assert "nothing written" in cursor["detail"], cursor
     # The rest need no file: doctor names how they connect instead.
     for agent in ("claude", "codex", "grok", "opencode"):
         wired_check = checks[f"agent.{agent}.wired"]
@@ -696,8 +693,9 @@ def test_wiring_is_read_off_the_agents_own_config_not_the_record(tmp_path):
     a doctor that reported "present, not wired" there would send the
     user to reinstall something already installed."""
     jail = Jail(tmp_path)
-    wired = _run_agent(jail, "install", "--all", "--json")
-    assert wired.returncode == 0, wired.stdout + wired.stderr
+    for args in (("install", "--all", "--json"), ("install", "cursor")):
+        wired = _run_agent(jail, *args)
+        assert wired.returncode == 0, wired.stdout + wired.stderr
     assert jail.record.exists()
 
     jail.record.unlink()
@@ -705,7 +703,7 @@ def test_wiring_is_read_off_the_agents_own_config_not_the_record(tmp_path):
     checks = checks_by_id(_run_doctor_in_jail(jail))
     cursor = checks["agent.cursor.wired"]
     assert cursor["status"] == "warn", cursor
-    assert "state record has no entry" in cursor["detail"], cursor
+    assert "old entries are still in its hooks file" in cursor["detail"], cursor
     assert "present, not wired" not in cursor["detail"], cursor
     # An agent delivered without a file names the entry as the cause of
     # doubled events, record or no record.
