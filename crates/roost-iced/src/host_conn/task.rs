@@ -2202,18 +2202,22 @@ mod tests {
         );
     }
 
-    /// The likeliest crash on start. `ExitStatus::code` is `None` for it,
-    /// so a status-only reading would have nothing to say.
+    /// The likeliest early exit is a crash on start. `ExitStatus::code` is
+    /// `None` for it, so a status-only reading would have nothing to say.
+    /// The signal is `SIGKILL`, not a crash's `SIGSEGV`: a `SIGSEGV` runs
+    /// the machine's core-dump handler (apport, systemd-coredump) before
+    /// the launcher is reaped, which puts that handler's speed under the
+    /// verdict budget and files a crash report on every run.
     #[tokio::test]
     async fn a_launcher_killed_by_a_signal_names_the_signal() {
         let dir = short_dir();
-        let bin = fake_launcher(dir.path(), session_launch::BIN_NAME, "kill -SEGV $$");
+        let bin = fake_launcher(dir.path(), session_launch::BIN_NAME, "kill -KILL $$");
         let error = launch_into_nothing(&bin, dir.path(), Duration::from_secs(5)).await;
         assert_eq!(
             settled(&error),
             (
-                "roost-session exited early (signal 11)",
-                "roost-session exited before it was ready (signal 11)"
+                "roost-session exited early (signal 9)",
+                "roost-session exited before it was ready (signal 9)"
             )
         );
     }

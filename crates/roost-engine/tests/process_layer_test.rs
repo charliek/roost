@@ -426,8 +426,13 @@ async fn an_agent_named_by_its_process_shows_at_blur_and_goes_with_it() {
         return;
     };
     let (tab, shell) = rig.bash_tab().await;
-    let (other, _) = rig.bash_tab().await;
+    let other = rig.bash_tab().await;
     rig.workspace.focus_tab(tab).unwrap();
+    // The focus asks for a look at `tab`, and a loaded sampler can read it
+    // after the agent below is in front (#748). A stamp asked for after it
+    // is the fence: the sampler reads every request it took before it
+    // applies any, so once the stamp shows, that look has read the shell.
+    rig.stamped_job(other).await;
 
     rig.type_line(tab, &command).await;
     wait_until("the agent leads the terminal, exec'd", || {
@@ -439,7 +444,7 @@ async fn an_agent_named_by_its_process_shows_at_blur_and_goes_with_it() {
         None,
         "the precondition: nothing has looked"
     );
-    rig.workspace.focus_tab(other).unwrap();
+    rig.workspace.focus_tab(other.0).unwrap();
     let listed = rig
         .wait(tab, "the agent named", |tab| tab.process.is_some())
         .await;
