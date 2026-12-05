@@ -41,7 +41,7 @@ mkdir "$run"
 
 `mkdir` fails when the directory is left from an earlier run. Move that one aside, or use another name everywhere below: old report files must not be read as this run's.
 
-Each worker's report file goes **inside that worker's own working directory**, because an agent can write there without asking for permission and may have to ask anywhere else. When the workers share your directory, the one `.roost-run` holds every brief and every report. When a worker has its own directory or git worktree, its report file is `.roost-run/<name>-report.md` under that directory. Keep the directory out of commits by adding `.roost-run/` to the repository's exclude file, the one `git rev-parse --git-path info/exclude` names (in a linked worktree `.git` is a file, so `.git/info/exclude` is not it).
+Each worker's report file goes **inside that worker's own working directory**, because an agent can write there without asking for permission and may have to ask anywhere else. When the workers share your directory, the one `.roost-run` holds every brief and every report. When a worker has its own directory or git worktree, its report file is `.roost-run/<name>-report.md` under that directory: make that `.roost-run` with `mkdir` too, before you start the worker, so that one left there by an earlier run fails the same way and its old report is never read as this run's. Keep the directory out of commits by adding `.roost-run/` to the repository's exclude file, the one `git rev-parse --git-path info/exclude` names (in a linked worktree `.git` is a file, so `.git/info/exclude` is not it).
 
 Every brief needs the task, the directory to work in, and the reporting rules. Use this text for the rules, with the worker's name and file filled in:
 
