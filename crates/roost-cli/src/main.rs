@@ -929,10 +929,13 @@ enum TabCmd {
     ///
     /// A prompt is at most 32 KiB, and CRLF is read as LF. One line is
     /// typed as-is. A prompt with a line break is pasted when the tab's
-    /// program has bracketed paste on (read with a `tab.dump` just
-    /// before the write, best-effort), and typed raw when it has not,
-    /// where a program that reads a line feed as Enter submits at the
-    /// first line. The Enter is never inside the paste.
+    /// program has bracketed paste on, read with a `tab.dump` just before
+    /// the write; that read is best-effort, as the program can change the
+    /// mode in between, and a refused read ends the verb with nothing
+    /// written. It is typed raw when the mode is off or the server
+    /// predates the field, where a program that reads a line feed as
+    /// Enter submits at the first line. The Enter is never inside the
+    /// paste.
     ///
     /// The stream is subscribed and fenced **before** the writes, and
     /// both writes go on the connection that subscription checked the
