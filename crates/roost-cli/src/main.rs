@@ -580,9 +580,10 @@ enum SkillCmd {
     /// Install the skill into `~/.agents/skills/roost/`, where Codex,
     /// Cursor, Antigravity and craze look, and link
     /// `~/.claude/skills/roost` (`$CLAUDE_CONFIG_DIR/skills/roost` when
-    /// that is set) to it for Claude Code. Run the same command again
-    /// after upgrading Roost: the installed copy does not follow the
-    /// binary.
+    /// that is set) to it for Claude Code. The link is made only when
+    /// that directory exists (the note says so otherwise); `--claude`
+    /// makes it anyway. Run the same command again after upgrading Roost:
+    /// the installed copy does not follow the binary.
     ///
     /// Refuses (exit 1) to replace anything it did not install unless
     /// `--force` is given, and never replaces a destination that is the
@@ -922,8 +923,9 @@ enum TabCmd {
     ///
     /// The Enter follows the text 200 ms later, so an agent busy for a
     /// moment does not read the two as one paste; if a `stalled` prompt's
-    /// text still sits in the input box, send Enter alone with `tab send
-    /// --bytes '\r'` rather than prompting again.
+    /// text still sits in the input box, send Enter alone to that tab
+    /// with `tab send --tab <id> --bytes '\r'` rather than prompting
+    /// again.
     ///
     /// The stream is subscribed and fenced **before** the writes, and
     /// both writes go on the connection that subscription checked the

@@ -166,6 +166,7 @@ fn claude_with_no_claude_is_usage() {
 #[test]
 fn install_then_reinstall_reports_installed_then_unchanged() {
     let world = World::new();
+    std::fs::create_dir(world.home.join(".claude")).expect("Claude Code's directory");
     let output = world.roostctl(&["skill", "install", "--json"]);
     assert_exit(&output, 0);
     let first = json(&stdout(&output));
@@ -249,4 +250,39 @@ fn an_unmanaged_skill_directory_is_refused_with_exit_1() {
     let output = world.roostctl(&["skill", "install", "--force", "--json"]);
     assert_exit(&output, 0);
     assert_eq!(json(&stdout(&output))["status"], "updated");
+}
+
+#[test]
+fn a_home_without_claude_code_gets_no_link_and_a_note() {
+    let world = World::new();
+    let output = world.roostctl(&["skill", "install", "--json"]);
+    assert_exit(&output, 0);
+    let result = json(&stdout(&output));
+    assert_eq!(
+        keys(&result),
+        ["dir", "files", "note", "scope", "skill", "status", "version"]
+    );
+    assert_eq!(result["status"], "installed");
+    assert!(
+        result["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("--claude")),
+        "{result}"
+    );
+    assert!(!world.home.join(".claude").exists());
+
+    let output = world.roostctl(&["skill", "install"]);
+    assert_exit(&output, 0);
+    assert!(
+        stderr(&output).starts_with("roostctl: note: "),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!world.home.join(".claude").exists());
+
+    let output = world.roostctl(&["skill", "install", "--claude", "--json"]);
+    assert_exit(&output, 0);
+    let result = json(&stdout(&output));
+    assert_eq!(result["target"], "../../.agents/skills/roost");
+    assert!(world.home.join(".claude/skills/roost").is_dir());
 }

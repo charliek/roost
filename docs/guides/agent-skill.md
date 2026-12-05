@@ -44,7 +44,10 @@ roostctl skill install
 It writes `~/.agents/skills/roost/`, where Codex, Cursor, Antigravity
 and craze look for skills, and links `~/.claude/skills/roost` to it for
 Claude Code (`$CLAUDE_CONFIG_DIR/skills/roost` when you set that), so
-each agent finds one copy. It refuses to overwrite a directory or link it
+each agent finds one copy. The link is made only when Claude Code's
+directory already exists: on a machine without Claude Code the install
+creates nothing there and says so in a note. Run it again after
+installing Claude Code, or pass `--claude` to make the link anyway. It refuses to overwrite a directory or link it
 did not make unless you pass `--force`, and running it again is
 harmless: an unchanged copy is reported as `unchanged`. For
 one repository only, `roostctl skill install --project` writes

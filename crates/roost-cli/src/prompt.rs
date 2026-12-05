@@ -28,9 +28,10 @@ use crate::UiSocket;
 /// the Enter in one read takes them as one paste, and an Enter inside a
 /// paste is not a submit; nothing on the wire says when the app has read
 /// the text, so the Enter, a write of its own, follows a typing-speed beat
-/// later. Once the text is written the Enter always follows, deadline or
-/// not, because a deadline that cut in between would leave the text
-/// unsubmitted in the box; the deadline is checked at the step after.
+/// later. `--timeout` is checked once before the text write and next at the
+/// gate: from the text write to the Enter, both writes and this pause run
+/// under the per-call ceiling alone, because a deadline that cut in between
+/// would leave the text unsubmitted in the box.
 const ENTER_PAUSE: Duration = Duration::from_millis(200);
 
 /// The most `--file` reads. A prompt is typed into a terminal, so a
@@ -212,10 +213,11 @@ async fn submit(ui: &mut UiSocket<'_>, args: Args, tab_id: i64) -> Result<Done, 
         .and_then(|tabs| wait::state_in(tabs, tab_id))
         == Some(TabState::Running);
 
+    settled.check_deadline(None)?;
     let conn = &mut legs.conn;
-    write(&settled, conn, tab_id, text.into_bytes()).await?;
+    write(conn, tab_id, text.into_bytes()).await?;
     tokio::time::sleep(ENTER_PAUSE).await;
-    enter(conn, tab_id).await?;
+    write(conn, tab_id, b"\r".to_vec()).await?;
     let sent = Instant::now();
 
     let (started_after, following) = if already_running {
@@ -407,30 +409,15 @@ fn refuse_blocked(tabs: &TabListResult, tab_id: i64) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The Enter after the text, under the per-call ceiling alone (see
+/// One of the two writes, under the per-call ceiling alone (see
 /// [`ENTER_PAUSE`]).
-async fn enter(conn: &mut IpcClient, tab_id: i64) -> Result<(), CliError> {
-    let params = TabWriteParams {
-        tab_id,
-        data: b"\r".to_vec(),
-    };
+async fn write(conn: &mut IpcClient, tab_id: i64, data: Vec<u8>) -> Result<(), CliError> {
+    let params = TabWriteParams { tab_id, data };
     let call = conn.call::<_, serde_json::Value>(ops::TAB_WRITE, params);
     match Bound::Ceiling.within(call).await {
         Some(written) => written.map(|_| ()).map_err(Into::into),
         None => Err(wait::unanswered(ops::TAB_WRITE)),
     }
-}
-
-async fn write(
-    waiting: &Waiting<'_>,
-    conn: &mut IpcClient,
-    tab_id: i64,
-    data: Vec<u8>,
-) -> Result<(), CliError> {
-    let params = TabWriteParams { tab_id, data };
-    let call = conn.call::<_, serde_json::Value>(ops::TAB_WRITE, params);
-    waiting.call(ops::TAB_WRITE, call).await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -560,6 +547,29 @@ mod tests {
         let at = fake.with(|world| world.written_at.clone());
         assert_eq!(at.len(), 2);
         assert!(at[1] - at[0] >= ENTER_PAUSE, "{:?}", at[1] - at[0]);
+    }
+
+    #[tokio::test]
+    async fn a_text_write_answered_after_the_deadline_still_gets_its_enter() {
+        let fake = quiet("prompt-late-text");
+        fake.on("tab.write", 1, Phase::Before, |world| {
+            world.instead = Some(Instead::Late(Duration::from_millis(600)));
+        });
+        let error = bounded(done(
+            &fake,
+            &["--timeout", "0.3", "--activity-timeout", "30", TEXT],
+        ))
+        .await
+        .expect_err("the deadline passed during the text write");
+        assert_eq!(refused(&error), (4, "timeout"), "{error:?}");
+        let wrote: Vec<Vec<u8>> = fake.with(|world| {
+            world
+                .writes
+                .iter()
+                .map(|(_, _, data)| data.clone())
+                .collect()
+        });
+        assert_eq!(wrote, [TEXT.as_bytes().to_vec(), b"\r".to_vec()]);
     }
 
     #[tokio::test]
@@ -1042,8 +1052,10 @@ mod tests {
         runs_then(&fake, "idle");
         let path = fifo.display().to_string();
         let done = done(&fake, &["--timeout", "1", "--file", &path]).await;
-        writer.join().expect("the writer");
+        // Before the join: a run that never opened the FIFO leaves the
+        // writer blocked in its own open.
         assert!(done.is_ok(), "{done:?}");
+        writer.join().expect("the writer");
         assert_eq!(
             fake.with(|world| world.writes[0].2.clone()),
             b"late brief".to_vec()

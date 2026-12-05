@@ -349,16 +349,19 @@ race between them:
    person or at a password prompt, exit 1 `blocked` with nothing
    written (below), unless `--force`.
 3. `tab.write` the text, on the request connection that subscription
-   checked the identity of.
+   checked the identity of. `--timeout` is checked once just before
+   this write (passed: exit 4 `timeout`, nothing written); from the text
+   write to the Enter the verb does not stop for `--timeout`, only for a
+   write the server does not answer at all.
 4. `tab.write` `\r` on that same connection, as a separate write, **200 ms
    after the text**. An app that reads the text and the Enter in one read
    takes them as one paste, and an Enter inside a paste is not a submit;
    right after a turn ends an agent can be too busy to read between two
    back-to-back writes, and nothing on the wire says when it has read the
    text, so the Enter waits a typing-speed beat. Once the text is written
-   the Enter always follows, even if `--timeout` runs out during the beat,
-   so the text is never left unsubmitted by the verb itself; the deadline
-   is checked at the next step.
+   the Enter always follows, even if `--timeout` runs out during the text
+   write or the beat, so the text is never left unsubmitted by the verb
+   itself; the deadline is checked at the next step.
 5. **The activity gate**: within `--activity-timeout`, or whatever
    `--timeout` has left, whichever is sooner, the tab must reach
    `running`. Otherwise exit 4 `stalled`.
@@ -432,7 +435,7 @@ once, and only against the same process. The writes are never repeated.
 | Exit | When |
 |---|---|
 | 0 | The turn settled in one of `--until` |
-| 4 `stalled` | The tab reached no `running` within `--activity-timeout` of the prompt. The text and the Enter *were* written, so the turn may yet start — read the tab with `tab dump` before sending anything again. If it shows your text still sitting in the agent's input box (the agent took the Enter as part of a paste), send Enter on its own with `tab send --bytes '\r'` rather than prompting again |
+| 4 `stalled` | The tab reached no `running` within `--activity-timeout` of the prompt. The text and the Enter *were* written, so the turn may yet start — read the tab with `tab dump` before sending anything again. If it shows your text still sitting in the agent's input box (the agent took the Enter as part of a paste), send Enter on its own to that tab with `tab send --tab <id> --bytes '\r'` rather than prompting again |
 | 4 `timeout` | `--timeout` ran out, whether in the gate or in the settled wait. `--timeout` always wins over `--activity-timeout` and keeps its own code |
 | 1 `blocked` | The tab is waiting on a person or at a password prompt; nothing was written. Pass `--force` to write anyway |
 | 2 `usage` | No `--tab` and no `ROOST_TAB_ID` (checked first, before the budget), a host `--tab`, a missing or non-positive `--timeout` with no `--no-timeout`, a non-positive `--activity-timeout`, both or neither of `<text>` and `--file`, or a `--file` that cannot be read, is not UTF-8, is over 256 KiB or holds an empty prompt |
@@ -1308,7 +1311,7 @@ skill to learn how to find one.
 roostctl skill                      # help, exit 0
 roostctl skill show                 # SKILL.md as markdown, on stdout
 roostctl skill show --json          # {"topic","format","content"}
-roostctl skill install              # ~/.agents/skills/roost + a link in ~/.claude/skills
+roostctl skill install              # ~/.agents/skills/roost + a link in ~/.claude/skills, if ~/.claude exists
 roostctl skill install --no-claude  # ~/.agents/skills/roost only
 roostctl skill install --project    # ./.agents/skills/roost only
 ```
@@ -1353,15 +1356,26 @@ Antigravity and craze look for skills, and makes `<claude dir>/skills/roost`
 a symlink to it for Claude Code. `<claude dir>` is `~/.claude`, or
 `$CLAUDE_CONFIG_DIR` when that is set (relative to `$HOME` if it is
 relative), the same directory Claude Code reads; with `--project` it is
-always `./.claude`. It writes only when you run it; Roost never runs it
-for you.
+always `./.claude`. A `$CLAUDE_CONFIG_DIR` that is set but not UTF-8 is
+`failed` rather than read as unset; `--no-claude` (or `--project`) does
+not read it. It writes only when you run it; Roost never runs it for
+you.
+
+**In your home the link follows Claude Code.** When `<claude dir>` does
+not exist, the install makes no link and creates nothing there, since a
+`~/.claude` it made would read as Claude Code installed. The skill is
+still installed, `link` and `target` are absent, and `note` says so. Run
+the install again once Claude Code is installed, or pass `--claude` to
+make the link (and the directory) anyway. A failed install removes any
+Claude directory it created; an empty `~/.agents/skills/` it created is
+left, as that directory belongs to the convention.
 
 | Flag | Effect |
 |---|---|
-| *(none)* | User scope: `~/.agents/skills/roost/` and the `<claude dir>/skills/roost` link |
+| *(none)* | User scope: `~/.agents/skills/roost/`, and the `<claude dir>/skills/roost` link when `<claude dir>` exists |
 | `--no-claude` | Write only `~/.agents/skills/roost/`; neither create nor touch the link |
 | `--project` | Project scope: `./.agents/skills/roost/` in the current directory, and no `./.claude/skills/roost` link |
-| `--claude` | With `--project`, also link `./.claude/skills/roost`. The default already does in your home. Combined with `--no-claude` it is `usage` (exit 2) |
+| `--claude` | Make the link, creating the Claude directory if it is missing: with `--project`, `./.claude/skills/roost`; in your home, `<claude dir>/skills/roost` even when Claude Code is not installed yet. Combined with `--no-claude` it is `usage` (exit 2) |
 | `--force` | Replace an unmanaged directory, a regular file or a foreign symlink at either destination. A symlink is replaced itself; what it points to is never deleted |
 | `--json` | Print the result as one JSON object on stdout, and a failure as the usual `{"error":{"code","message"}}` on stderr |
 
@@ -1376,6 +1390,11 @@ The marker is how a later run tells its own copy from yours:
   directory without a valid marker, one holding a file the marker does
   not list, a marker that cannot be read (the message gives the cause),
   a regular file and a symlink are refused unless `--force` is given.
+  Finder's `.DS_Store` files, at any depth, are the one exception: they
+  count as neither yours nor the skill's, so they never make a copy
+  unmanaged or changed, and a replacement drops them with the old copy.
+  Any other name, `.DS_Store.bak` or a directory named `.DS_Store`
+  included, is refused.
   The directory is checked again once it has been moved aside, so a file
   written into it while the install ran is never deleted without
   `--force`: the directory is put back and the install refused.
@@ -1412,10 +1431,10 @@ The marker is how a later run tells its own copy from yours:
 | `scope` | `user` or `project` |
 | `status` | `installed` (nothing was there), `updated` (a file, the marker or the link changed), or `unchanged` |
 | `dir` | The skill directory, absolute |
-| `link` | The `skills/roost` link in the Claude directory, absolute. Absent when no link is managed (`--no-claude`, or `--project` without `--claude`) |
+| `link` | The `skills/roost` link in the Claude directory, absolute. Absent when no link is managed: `--no-claude`, `--project` without `--claude`, or a home where `<claude dir>` does not exist |
 | `target` | The link's stored target: relative for a link this command made, whatever it was for a link it kept. Absent with `link` |
 | `files` | The skill's files, relative to `dir`, not counting the marker |
-| `note` | Present only with something to say: that Claude Code already loads the skill from the Roost plugin as `roost:roost` (enabled in `<claude dir>/settings.json`, or handed to this tab through `CLAUDE_CODE_PLUGIN_DIRS`), so the link duplicates it, with the `rm` that removes it; or where a previous copy could not be deleted |
+| `note` | Present only with something to say: that `<claude dir>` does not exist, so no link was made, and how to make it; that Claude Code already loads the skill from the Roost plugin as `roost:roost` (enabled in `<claude dir>/settings.json`, or handed to this tab through `CLAUDE_CODE_PLUGIN_DIRS`), so the link duplicates it, with the `rm` that removes it; or where a previous copy could not be deleted |
 
 A path that is not UTF-8 is printed with U+FFFD in place of the bytes
 that are not. Without `--json` it prints the status and the two paths,
@@ -1424,7 +1443,7 @@ and the note, if any, on stderr.
 | Exit | When |
 |---|---|
 | 0 | Installed, updated or unchanged |
-| 1 | `failed`: a refusal (the message says what is there and to re-run with `--force`, or with `--no-claude` for overlapping destinations), `HOME` not an absolute path, or a write that failed |
+| 1 | `failed`: a refusal (the message says what is there and to re-run with `--force`, or with `--no-claude` for overlapping destinations), `HOME` not an absolute path, a `CLAUDE_CONFIG_DIR` that is not UTF-8 (re-run with `--no-claude`), or a write that failed |
 | 2 | `usage`: `--claude` with `--no-claude`, or an unknown flag |
 
 **After upgrading Roost, run the same install again**: the same flags,

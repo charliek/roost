@@ -909,7 +909,7 @@ impl Waiting<'_> {
 
     /// A timeout once the deadline has passed, naming each tab's state when
     /// a snapshot has shown them.
-    fn check_deadline(&self, observed: Option<&[Observed]>) -> Result<(), CliError> {
+    pub(crate) fn check_deadline(&self, observed: Option<&[Observed]>) -> Result<(), CliError> {
         let passed = match self.bound {
             Bound::Deadline(deadline) => Instant::now() >= deadline,
             Bound::Ceiling => self.timeout == 0.0,
@@ -922,18 +922,6 @@ impl Waiting<'_> {
 
     pub(crate) fn cut(&self, op: &str) -> CliError {
         cut_short(self.bound, self.timeout, &self.tabs, op)
-    }
-
-    /// One socket call under the bound.
-    pub(crate) async fn call<T, E: Into<CliError>>(
-        &self,
-        op: &str,
-        step: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, CliError> {
-        match self.bound.within(step).await {
-            Some(done) => done.map_err(Into::into),
-            None => Err(self.cut(op)),
-        }
     }
 
     async fn identify(&self, ui: &mut UiSocket<'_>) -> Result<IdentifyResult, CliError> {

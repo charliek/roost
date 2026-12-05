@@ -131,7 +131,7 @@ roostctl tab prompt --tab N --until running --timeout 30 --file "$PWD/answer.md"
 `--timeout` is required unless you pass `--no-timeout`: a turn's length is not something this verb can guess. `--until running` returns as soon as the turn starts instead of when it ends. `--file` reads the prompt from a file (`-` is stdin), which is the way to send an agent anything longer than a line. `tab prompt` is for an agent's input box: a shell would run a multi-line prompt line by line.
 
 - Exit 1 `blocked`: the tab is waiting on a person (a permission or question dialog, or a password prompt), and nothing was written, because the text and its Enter would have answered the dialog. Read the tab with `tab dump` and deal with the dialog first. `--force` writes anyway; a tab can read as waiting with no dialog on screen, and `tab dump` shows which it is.
-- Exit 4 `stalled`: the text and the Enter **were** written, but the tab did not reach `running` within `--activity-timeout`. Read the tab before sending anything again. If your text is still sitting in the agent's input box, send Enter on its own with `tab send --bytes '\r'`.
+- Exit 4 `stalled`: the text and the Enter **were** written, but the tab did not reach `running` within `--activity-timeout`. Read the tab before sending anything again. If your text is still sitting in the agent's input box, send Enter on its own to that tab: `roostctl tab send --tab N --bytes '\r'`.
 
 Two caveats. The gate is **temporal, not causal**: it only checks that the tab reached `running` after the prompt, not that this prompt is what caused it. And a tab whose agent reports nothing to Roost (no hooks installed, and not one of the agents that report directly) never reaches `running`, so the gate ends in `stalled` by design.
 

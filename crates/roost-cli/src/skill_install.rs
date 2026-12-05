@@ -28,6 +28,9 @@ use serde::Serialize;
 use crate::error::CliError;
 
 const MARKER: &str = ".roostctl-managed";
+/// What macOS Finder leaves in a directory it has shown. Never read and
+/// never kept: an install that replaces the copy drops it with the rest.
+const FINDER_FILE: &str = ".DS_Store";
 const MARKER_HEAD: &str = "managed by roostctl skill install";
 const PROBE_CAP: u64 = 1 << 20;
 const MARKER_CAP: u64 = 64 << 10;
@@ -40,7 +43,7 @@ pub struct Args {
     /// Claude Code link `.claude/skills/roost` (in your home,
     /// `$CLAUDE_CONFIG_DIR/skills/roost` when that is set). Pass it where
     /// Claude Code already loads the skill from the Roost plugin
-    /// (`roost:roost`).
+    /// (`roost:roost`). `$CLAUDE_CONFIG_DIR` is then not read.
     #[arg(long, conflicts_with = "claude")]
     pub no_claude: bool,
     /// Install into `./.agents/skills/roost/` in the current directory
@@ -49,8 +52,10 @@ pub struct Args {
     /// `.claude` or `skills` directory.
     #[arg(long)]
     pub project: bool,
-    /// Also create the `.claude/skills/roost` link: the default in your
-    /// home, opt-in with `--project`.
+    /// Also create the `.claude/skills/roost` link, and Claude Code's
+    /// directory with it if that is missing. In your home the link is made
+    /// without this flag when Claude Code's directory already exists; with
+    /// `--project` it is made only with this flag.
     #[arg(long)]
     pub claude: bool,
     /// Replace an unmanaged directory, a file, or a foreign symlink at
@@ -101,7 +106,10 @@ pub fn run(args: &Args, json: bool) -> Result<i32, CliError> {
     } else {
         None
     };
-    let claude_config_dir = config_dir_env(Agent::Claude).and_then(|key| std::env::var(key).ok());
+    let claude_config_dir = config_dir_env(Agent::Claude)
+        .map(|key| claude_config_dir(args, key, std::env::var_os(key)))
+        .transpose()?
+        .flatten();
     let plugin_dirs = std::env::var_os(CLAUDE_PLUGIN_DIRS);
     let installed = install(
         args,
@@ -127,6 +135,30 @@ pub fn run(args: &Args, json: bool) -> Result<i32, CliError> {
         let _ = writeln!(io::stderr().lock(), "roostctl: note: {note}");
     }
     Ok(0)
+}
+
+/// `$CLAUDE_CONFIG_DIR` (named `key`) as the install reads it: not at all
+/// when no user-scope link can follow from it, and refused when set but
+/// not UTF-8 rather than read as unset, which would link into `~/.claude`
+/// instead of the directory Claude Code uses.
+fn claude_config_dir(
+    args: &Args,
+    key: &str,
+    value: Option<std::ffi::OsString>,
+) -> Result<Option<String>, CliError> {
+    if args.no_claude || args.project {
+        return Ok(None);
+    }
+    value
+        .map(|value| {
+            value.into_string().map_err(|_| {
+                failed(format!(
+                    "{key} is set but is not UTF-8, so the Claude Code directory cannot be found; \
+                     re-run with --no-claude to install without the Claude Code link"
+                ))
+            })
+        })
+        .transpose()
 }
 
 fn describe(installed: &Installed) -> String {
@@ -167,6 +199,14 @@ fn plugin_note(link: &Path) -> String {
         "Claude Code already loads this skill from the Roost plugin as `roost:roost`; remove \
          the duplicate with `rm {}` and pass `--no-claude` next time.",
         shell_word(link)
+    )
+}
+
+fn no_claude_dir_note(claude_root: &Path) -> String {
+    format!(
+        "the Claude Code directory {} does not exist, so no link was made; run the install \
+         again after installing Claude Code, or pass --claude, to make it",
+        claude_root.display()
     )
 }
 
@@ -269,6 +309,14 @@ fn install(
         .components()
         .collect()
     };
+    // In the home the link follows Claude Code, not the other way round:
+    // a `~/.claude` made here would read as Claude Code installed
+    // (`Home::is_present`).
+    let no_claude_dir = !args.project
+        && !args.claude
+        && want_link
+        && matches!(fs::symlink_metadata(&claude_root), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    let want_link = want_link && !no_claude_dir;
     let claude_skills = claude_root.join("skills");
     let link = claude_skills.join(SKILL_NAME);
     let names: Vec<String> = env.files.iter().map(|(p, _)| p.to_string()).collect();
@@ -349,9 +397,12 @@ fn install(
         Link::Missing
     };
 
-    let mut note =
+    let mut note = if no_claude_dir {
+        Some(no_claude_dir_note(&claude_root))
+    } else {
         (!args.project && want_link && roost_plugin_loaded(&claude_root, env.plugin_dirs))
-            .then(|| plugin_note(&link));
+            .then(|| plugin_note(&link))
+    };
     let result = |status: &'static str, target: Option<PathBuf>, note: Option<String>| Installed {
         skill: SKILL_NAME,
         version: env.version.to_string(),
@@ -377,7 +428,9 @@ fn install(
     // Phase 3: stage, swap, link; roll both back on any failure.
     fs::create_dir_all(&agents_skills)
         .map_err(|e| io_failed("cannot create", &agents_skills, &e))?;
+    let mut made_claude_dirs = Made::default();
     if want_link {
+        made_claude_dirs = Made::missing(&claude_skills);
         fs::create_dir_all(&claude_skills)
             .map_err(|e| io_failed("cannot create", &claude_skills, &e))?;
     }
@@ -480,6 +533,7 @@ fn install(
                 &link,
                 &claude_skills,
                 link_state,
+                args.force,
                 &mut link_backup,
                 fail_at,
             );
@@ -511,6 +565,7 @@ fn install(
             None => joined,
         });
     }
+    made_claude_dirs.keep();
     let fresh = matches!(canon_state, Canon::Missing | Canon::Empty);
     let status = if fresh && (!want_link || link_state == Link::Missing) {
         "installed"
@@ -528,6 +583,7 @@ fn make_link(
     link: &Path,
     claude_skills: &Path,
     state: Link,
+    force: bool,
     backup: &mut Option<Aside>,
     fail_at: &dyn Fn(Step) -> io::Result<()>,
 ) -> Result<PathBuf, String> {
@@ -555,6 +611,22 @@ fn make_link(
         }
         let aside =
             Aside::take(link, stage_parent, "oldlink").map_err(|e| e.message().to_string())?;
+        // Without `--force` the pre-flight only lets a link through, and
+        // as with the skill directory the moved entry is the look that
+        // counts.
+        let still_a_link =
+            fs::symlink_metadata(&aside.path).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !force && !still_a_link {
+            let refusal = format!(
+                "{} changed during the install: it is no longer a link; re-run with --force to \
+                 replace it",
+                link.display()
+            );
+            return Err(match aside.restore(link) {
+                Ok(()) => refusal,
+                Err(e) => format!("{refusal}; {e}"),
+            });
+        }
         *backup = Some(aside);
         fail_at(Step::LinkAside).map_err(|e| e.to_string())?;
     }
@@ -630,6 +702,39 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         if !self.kept {
             let _ = remove_entry(&self.path);
+        }
+    }
+}
+
+/// The directories `create_dir_all` is about to make, deepest first,
+/// removed again (each only while empty) unless [`Self::keep`] says the
+/// install held, so a failed one leaves no Claude Code directory behind.
+#[derive(Default)]
+struct Made {
+    dirs: Vec<PathBuf>,
+}
+
+impl Made {
+    fn missing(path: &Path) -> Self {
+        let dirs = path
+            .ancestors()
+            .take_while(|dir| {
+                fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            })
+            .map(Path::to_path_buf)
+            .collect();
+        Made { dirs }
+    }
+
+    fn keep(&mut self) {
+        self.dirs.clear();
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        for dir in &self.dirs {
+            let _ = fs::remove_dir(dir);
         }
     }
 }
@@ -741,6 +846,8 @@ fn walk(root: &Path, rel: &Path, found: &mut Vec<(PathBuf, fs::FileType)>) -> io
 fn inspect(dir: &Path, marker: &str, files: &[(&str, &str)]) -> io::Result<Inspection> {
     let mut entries = Vec::new();
     walk(dir, Path::new(""), &mut entries)?;
+    entries
+        .retain(|(rel, kind)| !kind.is_file() || rel.file_name() != Some(OsStr::new(FINDER_FILE)));
     if entries.is_empty() {
         return Ok(Inspection::Empty);
     }
@@ -1051,6 +1158,13 @@ mod tests {
             }
         }
 
+        /// A home where Claude Code is installed: `~/.claude` exists.
+        fn with_claude() -> Self {
+            let world = World::new();
+            fs::create_dir(world.home.join(".claude")).expect("claude");
+            world
+        }
+
         fn env<'a>(&'a self, files: &'a [(&'a str, &'a str)]) -> Env<'a> {
             Env {
                 home: Some(&self.home),
@@ -1129,7 +1243,7 @@ mod tests {
 
     #[test]
     fn a_fresh_user_install_writes_the_skill_and_a_relative_link() {
-        let world = World::new();
+        let world = World::with_claude();
         let installed = world.install(&user(), V1).expect("install");
         assert_eq!(installed.status, "installed");
         assert_eq!(installed.scope, "user");
@@ -1157,7 +1271,7 @@ mod tests {
 
     #[test]
     fn a_second_install_is_unchanged_and_writes_nothing() {
-        let world = World::new();
+        let world = World::with_claude();
         world.install(&user(), V1).expect("first");
         let inode = fs::metadata(world.canon()).expect("dir").ino();
         let installed = world.install(&user(), V1).expect("second");
@@ -1451,7 +1565,7 @@ mod tests {
 
     #[test]
     fn a_dangling_link_to_the_skill_is_recreated_without_force() {
-        let world = World::new();
+        let world = World::with_claude();
         world.install(&user(), V1).expect("install");
         fs::remove_dir_all(world.canon()).expect("the skill went away");
         assert!(fs::metadata(world.link()).is_err(), "the link dangles");
@@ -1473,7 +1587,7 @@ mod tests {
 
     #[test]
     fn a_failure_after_the_swap_rolls_both_destinations_back() {
-        let world = World::new();
+        let world = World::with_claude();
         world.install(&user(), V1).expect("v1");
         let link_before = fs::read_link(world.link()).expect("link");
 
@@ -1736,6 +1850,43 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_that_replaces_the_link_after_the_preflight_is_never_deleted() {
+        let world = World::with_claude();
+        world.install(&user(), V1).expect("v1");
+        fs::remove_dir_all(world.canon()).expect("the link now dangles");
+        let link = world.link();
+        let meddle = |step: Step| {
+            if step == Step::SkillPlaced {
+                fs::remove_file(&link)?;
+                fs::create_dir(&link)?;
+                fs::write(link.join("notes.md"), "written meanwhile")?;
+            }
+            Ok(())
+        };
+        assert_refused(
+            install(&user(), &world.env(V1), &meddle),
+            "changed during the install",
+        );
+        assert_eq!(
+            fs::read_to_string(world.link().join("notes.md")).expect("kept in place"),
+            "written meanwhile"
+        );
+        assert!(
+            fs::symlink_metadata(world.canon()).is_err(),
+            "the skill directory is rolled back"
+        );
+        assert!(world.leftovers().is_empty(), "{:?}", world.leftovers());
+
+        let forced = Args {
+            force: true,
+            ..user()
+        };
+        install(&forced, &world.env(V1), &|_| Ok(())).expect("--force replaces it");
+        assert!(same_dir(&world.link(), &world.canon()));
+        assert!(world.leftovers().is_empty(), "{:?}", world.leftovers());
+    }
+
+    #[test]
     fn scratch_names_another_process_holds_are_never_removed() {
         let world = World::new();
         let parent = world.home.join(".agents");
@@ -1810,5 +1961,151 @@ mod tests {
             assert!(error.message().contains(cause), "{shape}: {error:?}");
             assert!(error.message().contains("--force"), "{shape}: {error:?}");
         }
+    }
+
+    #[test]
+    fn a_home_without_claude_code_gets_no_link_and_no_claude_dir() {
+        let world = World::new();
+        let claude = world.home.join(".claude");
+        let installed = world.install(&user(), V1).expect("install");
+        assert_eq!(installed.status, "installed");
+        assert_eq!(installed.link, None);
+        assert_eq!(installed.target, None);
+        assert_eq!(installed.note, Some(no_claude_dir_note(&claude)));
+        assert_tree(&world.canon(), V1, "9.9.9");
+        assert!(fs::symlink_metadata(&claude).is_err());
+        let json = serde_json::to_value(&installed).expect("serializes");
+        assert!(
+            json.get("link").is_none() && json.get("target").is_none(),
+            "{json}"
+        );
+
+        let again = world.install(&user(), V1).expect("again");
+        assert_eq!(again.status, "unchanged");
+        assert_eq!(again.note, Some(no_claude_dir_note(&claude)));
+        assert!(fs::symlink_metadata(&claude).is_err());
+
+        let updated = world.install(&user(), V2).expect("update");
+        assert_eq!(updated.status, "updated");
+        assert!(fs::symlink_metadata(&claude).is_err());
+
+        // Once Claude Code is there, the same command makes the link.
+        fs::create_dir(&claude).expect("claude");
+        let linked = world.install(&user(), V2).expect("link");
+        assert_eq!(linked.status, "updated");
+        assert_eq!(linked.note, None);
+        assert!(same_dir(&world.link(), &world.canon()));
+    }
+
+    #[test]
+    fn claude_makes_the_link_and_its_directory_in_a_home_without_claude_code() {
+        let world = World::new();
+        let args = Args {
+            claude: true,
+            ..user()
+        };
+        let installed = world.install(&args, V1).expect("install");
+        assert_eq!(installed.status, "installed");
+        assert_eq!(installed.link, Some(lossy(&world.link())));
+        assert_eq!(installed.note, None);
+        assert!(same_dir(&world.link(), &world.canon()));
+    }
+
+    #[test]
+    fn a_failed_install_takes_back_the_claude_dirs_it_made() {
+        let world = World::new();
+        let args = Args {
+            claude: true,
+            ..user()
+        };
+        let error = install(&args, &world.env(V1), &|step| match step {
+            Step::SkillPlaced => Err(io::Error::other("injected")),
+            Step::SkillStaged | Step::LinkAside => Ok(()),
+        })
+        .expect_err("fails");
+        assert!(error.message().contains("injected"), "{error:?}");
+        assert!(fs::symlink_metadata(world.home.join(".claude")).is_err());
+
+        // Only what it made: an existing `~/.claude` stays, its new
+        // `skills/` goes.
+        let world = World::with_claude();
+        let _ = install(&user(), &world.env(V1), &|_| Err(io::Error::other("x")));
+        assert!(world.home.join(".claude").is_dir());
+        assert!(fs::symlink_metadata(world.home.join(".claude/skills")).is_err());
+    }
+
+    #[test]
+    fn finder_files_neither_block_an_upgrade_nor_change_unchanged() {
+        let world = World::with_claude();
+        world.install(&user(), V1).expect("v1");
+        for at in [".DS_Store", "references/.DS_Store"] {
+            fs::write(world.canon().join(at), "finder").expect("finder file");
+        }
+        assert_eq!(
+            world.install(&user(), V1).expect("again").status,
+            "unchanged"
+        );
+        assert!(world.canon().join(".DS_Store").is_file());
+
+        let installed = world
+            .install(&user(), V2)
+            .expect("an upgrade without --force");
+        assert_eq!(installed.status, "updated");
+        assert_tree(&world.canon(), V2, "9.9.9");
+        assert!(world.leftovers().is_empty(), "{:?}", world.leftovers());
+
+        // The exact name only, and never a directory of that name.
+        for (plant, needle) in [
+            (
+                (|at: &Path| fs::write(at.join("._SKILL.md"), "x").expect("file")) as fn(&Path),
+                "holds ._SKILL.md",
+            ),
+            (
+                |at| fs::write(at.join(".DS_Store.bak"), "x").expect("file"),
+                "holds .DS_Store.bak",
+            ),
+            (
+                |at| fs::create_dir(at.join(".DS_Store")).expect("dir"),
+                "holds .DS_Store",
+            ),
+        ] {
+            let world = World::with_claude();
+            world.install(&user(), V1).expect("v1");
+            plant(&world.canon());
+            assert_refused(world.install(&user(), V2), needle);
+        }
+    }
+
+    #[test]
+    fn a_claude_config_dir_that_is_not_utf8_is_refused_unless_unused() {
+        let bad = || Some(std::ffi::OsString::from(OsStr::from_bytes(b"/c\xff")));
+        let error = claude_config_dir(&user(), "CLAUDE_CONFIG_DIR", bad()).expect_err("refused");
+        assert_eq!(error.code(), "failed");
+        assert_eq!(error.exit_code(), 1);
+        assert!(error.message().contains("CLAUDE_CONFIG_DIR"), "{error:?}");
+        assert!(error.message().contains("--no-claude"), "{error:?}");
+        for unused in [
+            Args {
+                no_claude: true,
+                ..user()
+            },
+            Args {
+                project: true,
+                ..user()
+            },
+        ] {
+            assert_eq!(
+                claude_config_dir(&unused, "CLAUDE_CONFIG_DIR", bad()).expect("not read"),
+                None
+            );
+        }
+        assert_eq!(
+            claude_config_dir(&user(), "CLAUDE_CONFIG_DIR", Some("/c".into())).expect("read"),
+            Some("/c".to_string())
+        );
+        assert_eq!(
+            claude_config_dir(&user(), "CLAUDE_CONFIG_DIR", None).expect("unset"),
+            None
+        );
     }
 }
