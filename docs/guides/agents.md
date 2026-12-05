@@ -181,11 +181,11 @@ an agent that speaks it is heard the moment it starts.
 |---|---|---|
 | Claude Code | yes | `claude-code` |
 | Codex | yes | `codex` |
-| Grok CLI (1.0.70 or later) | yes | `grok` (1.0.77 or later), `grok-build` before |
+| Grok CLI (1.0.70 or later), and Grok Build 2.x, which a `cursor-agent` updated to it also runs | yes | `grok` (1.0.77 or later), `grok-build` before |
 | crush | yes | `crush` |
 | pi | yes | `pi` |
-| Antigravity CLI (checked with 1.5.24) | yes | `antigravity` |
-| cursor-agent, OpenCode (1.19) | no — hooks only | |
+| Antigravity CLI (`agy`, checked with 1.5.24) | yes | `antigravity` |
+| the legacy Cursor CLI (`cursor-agent`), OpenCode (1.19) | no — hooks only | |
 
 What it gives you, beside the hooks:
 
@@ -649,7 +649,7 @@ has already ended.
 
 | The process in front | The row |
 |---|---|
-| `claude`, `codex`, `opencode`, `cursor-agent`, `grok`, `crush`, `pi` | that agent |
+| `claude`, `codex`, `opencode`, `cursor-agent`, `grok`, `crush`, `pi`, `agy` (Antigravity) | that agent |
 | `node`, `bun`, `deno` or `python` running a script named like one of those (`codex.js`), or kept in a `claude-code`, `codex`, `opencode`, `opencode-ai` or `cursor-agent` directory | that agent |
 
 The row reads **Running**, or **Suspended** after `Ctrl-Z`, and never

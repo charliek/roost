@@ -226,3 +226,71 @@ above came from the 0.98.2 tarball.
    with no hooks of their own starts at `idle`.
 4. **crush:** 7501 needs crush 0.98 or newer; the apt build gives Roost
    nothing.
+
+## Re-capture, 2026-12-05
+
+**Captured on the Pop!_OS dev box** after Cursor's CLI became Grok Build
+2.0 ("unified"), to decide what Roost keeps of its Cursor integration
+(DL-38). Same harness and replies (`tools/agent-status/capture.py`).
+Startup captures ran under a temp `HOME` signed out; the turn captures
+ran in the real `HOME`, logged in, in fresh scratch directories.
+
+### Versions
+
+| Agent | Version | Process name | 7501 `app` |
+|---|---|---|---|
+| Grok Build (unified) | 2.0.13 (`grok --version`: `[unified]`) | `grok` | `grok` |
+| the same binary as `cursor-agent` | 2.0.13 | `cursor-agent` | `grok` |
+| the same binary as `agent` | 2.0.13 | `agent` | `grok` |
+| Antigravity CLI | 1.5.24 | `agy` | `antigravity` |
+
+`~/.local/bin/{grok,cursor-agent,agent}` are all symlinks to
+`~/.grok/downloads/agent-host-2.0.13-linux-x86_64`; the switch is
+recorded in `~/.cursor/grok-switch.json` (`"provider": "cursor-cli"`,
+`"state": "active"`). The legacy Cursor CLI comes back only with
+`cursor-agent update --channel cursor`, and no end date for that channel
+is published.
+
+### What each sends
+
+**Grok 2.0.13, launched as `grok` or `cursor-agent`.** Identical. Probes
+first (about 50 ms after start, terminator ST), then:
+- Signed out: `blocked`, `kind=auth`, msg "Sign in to Grok"; exit sends
+  `clear`.
+- Signed in, with any user hook file present: `blocked`,
+  `kind=permission`, msg "Trust this folder?", then `idle` after Enter.
+  Grok's own docs (`~/.grok/docs/user-guide/10-hooks.md`, "Hook
+  Locations") say this is the rule: while *any* user hook exists
+  (`~/.grok/hooks/*.json`, `~/.claude/settings.json`,
+  `~/.cursor/hooks.json`, …), folder trust asks in every folder but
+  `$HOME`.
+- A turn: `working` "Waiting for response…", `working` "Responding",
+  `done` "Turn complete in 3.3s.". Ctrl-C twice: `clear`.
+
+**Grok 2.0.13 and `~/.cursor/hooks.json`.** From the same doc ("Cursor
+Hook Compatibility"): Grok reads the file's *matcher groups* (Claude's
+shape) and runs Cursor's own flat entries — the shape Roost writes —
+only under `preToolUse`, and only while `[features]
+cursor_hook_entries` is on, which it is not by default. Every other
+Roost entry loads as the error "this Cursor hook won't run". So Roost's
+Cursor entries no longer deliver anything to a unified install, and
+their only effect is the trust prompt above.
+
+**agy 1.5.24.** Probes first (terminator BEL), then:
+- A fresh directory: `blocked`, `kind=permission`, msg "Trust this
+  folder?", then `idle` after Enter. Unlike Grok's, this prompt does not
+  depend on hook files.
+- A turn that runs a shell command: `working` (no msg), then `done`
+  with msg "Ran \`echo roost-probe\`:", then `idle` on the next key. The
+  command was auto-approved, so no permission `blocked` was captured.
+- Exit (Ctrl-C twice): `idle`, never `clear`. Roost ends the record
+  when the process is gone and the shell has the terminal back.
+
+### What this changes
+
+1. **Cursor (DL-38):** a unified `cursor-agent` is Grok and is heard over
+   7501 with nothing installed. Roost's `hooks.json` entries are inert
+   there and cost every Grok user a trust prompt, so Roost stops writing
+   them and the retire takes them out.
+2. **agy** gets a process-name row (`agy` → `antigravity`), so it is
+   listed before its first record and with `AGY_CLI_OSC7501=off`.

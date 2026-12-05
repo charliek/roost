@@ -1,0 +1,8 @@
+[{"wait7501":"state=blocked", "timeout":20}, {"sleep":1}, {"send":"\r"},
+ {"quiet":4, "timeout":30},
+ {"send":"run the shell command: echo roost-probe"}, {"sleep":1}, {"send":"\r"},
+ {"wait7501":"state=(blocked|done|error)", "timeout":120, "optional": true},
+ {"sleep":2}, {"send":"\r"},
+ {"wait7501":"state=(done|error)", "timeout":120, "optional": true},
+ {"quiet":5, "timeout":60},
+ {"send":"\u0003"}, {"sleep":0.7}, {"send":"\u0003"}, {"sleep":3}]
