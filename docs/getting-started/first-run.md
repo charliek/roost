@@ -53,22 +53,16 @@ for the full mechanics, including what a mid-switch failure does.
 An upgrade from the old Swift `Roost.app` keeps its in-process tabs: it
 already has a `state.json` on disk, so no default fires.
 
-## Coding agents: usually no card
+## Coding agents: no card
 
 Roost connects Claude Code, OpenCode, Codex and Grok without asking and
 without writing to their settings files: Claude Code and OpenCode get a
 plugin through each tab's environment, and Codex and Grok report their
-status to the terminal themselves. So most first launches show no agent
-card at all.
-
-The one exception is Cursor (cursor-agent), which reads its turn-end hook
-only from its own `~/.cursor/hooks.json`. If Cursor is installed, the
-first launch shows the **Agent integration** card with one unchecked row
-for it: check it and press Continue to let Roost add its entries to that
-file, or press Continue as it is to leave Cursor off. "Decide later"
-writes nothing and asks again next launch. Every agent can be switched
-off later from **Agent Integration…** in the command palette (or, on
-Mac, the View menu). See [Agent integration → The Agent Integration
+status to the terminal themselves, as do Antigravity (`agy`) and
+Cursor's CLI, which is Grok Build now. So no launch shows an agent
+card. Every agent can be switched off from **Agent Integration…** in
+the command palette (or, on Mac, the View menu), though a switched-off
+Codex or Grok still reports over OSC 7501. See [Agent integration → The Agent Integration
 card](../guides/agents.md#the-agent-integration-card).
 
 ## Persistence

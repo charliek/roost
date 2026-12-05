@@ -9,10 +9,10 @@ standing between a bug in the install engine and a developer's real
 `~/.claude/settings.json`.
 
 `jailed_ui` and its helpers followed the jail here for the same reason
-(plan 064 C7): three modules now launch a second, fully redirected Roost
-— the startup-ensure lanes, the host-client lane, and the consent-card
-lanes — and a launcher that drifted between copies would be a launcher
-that stopped being jailed in one of them. It is also the ONE place in
+(plan 064 C7): three modules launch a second, fully redirected Roost —
+the startup-retire lanes, the host-client lane, and the Agent
+Integration card lanes — and a launcher that drifted between copies
+would be a launcher that stopped being jailed in one of them. It is also the ONE place in
 the tree that sets `ROOST_AGENT_HOOKS_FORCE=1`, which lifts the install
 engine's test-mode refusal; everything it can reach is inside the jail,
 and `assert_jailed` on the merged environment is what says so.
@@ -44,19 +44,30 @@ AGENT_CONFIG_DIR_ENV = {
     "opencode": "OPENCODE_CONFIG_DIR",
 }
 
-# Report order of `roost_agent_install::ALL_AGENTS`.
-INSTALLABLE_AGENTS = ("claude", "codex", "grok", "cursor", "opencode")
+# The agents Roost connects, in `roost_agent_install::ALL_AGENTS` order:
+# what `agent install --all` writes and the card has a row for.
+CONNECTED_AGENTS = ("claude", "codex", "grok", "opencode")
+
+# What an agent's own CLI keeps in its config directory, which Roost
+# neither writes nor owns: a launch runs `claude plugin list --json` to
+# read Claude's sideload policy, and Claude saves its state as it does.
+AGENT_OWN_STATE = {"claude": {".claude.json", "backups"}}
+
+# Every agent with an adapter, in `roost_agent_install::every_agent`
+# order: the connected ones, then Cursor, retired (DL-38) but still
+# installable by name for its legacy CLI.
+INSTALLABLE_AGENTS = (*CONNECTED_AGENTS, "cursor")
 
 # The variables §3.9 pins. `XDG_CONFIG_HOME` is belt and braces:
 # Roost's own state record is `$HOME/.config/roost/agent-hooks.json`
 # whatever XDG says, so `HOME` already covers it — but a future move to
 # the XDG dir must not silently unjail this suite.
 #
-# `ROOST_CONFIG` is not belt and braces. Since plan 064 the install
-# engine *writes* `agent-hooks` into `config.conf` — `Home::config_path`
-# resolves it through the same `ROOST_CONFIG`-then-`$HOME` rule the UI
-# uses — so a stray value in a developer's shell would send a raise at
-# their real config file while every other variable here stayed jailed.
+# `ROOST_CONFIG` is not belt and braces. The install engine *writes* the
+# agent keys into `config.conf` — `Home::config_path` resolves it through
+# the same `ROOST_CONFIG`-then-`$HOME` rule the UI uses — so a stray value
+# in a developer's shell would send a retire's carry-over at their real
+# config file while every other variable here stayed jailed.
 JAIL_ENV_KEYS = ("HOME", "XDG_CONFIG_HOME", "ROOST_CONFIG", *AGENT_CONFIG_DIR_ENV.values())
 
 # Checked only when set — see `Jail.assert_jailed` for why absence is
@@ -93,7 +104,7 @@ class Jail:
         self,
         root,
         *,
-        agent_hooks: "str | None" = ", ".join(INSTALLABLE_AGENTS),
+        agent_hooks: "str | None" = None,
         present=INSTALLABLE_AGENTS,
     ):
         self.root = root.resolve()
@@ -121,17 +132,17 @@ class Jail:
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / ".config"),
             # The same file `HOME` already resolves to, said explicitly:
-            # a raise writes this key, and a process that reached it by
-            # a different rule than the one the jail asserts on would
-            # write somewhere `assert_jailed` never looked.
+            # the retire and `agent set` write it, and a process that
+            # reached it by a different rule than the one the jail asserts
+            # on would write somewhere `assert_jailed` never looked.
             "ROOST_CONFIG": str(self.config),
             **{env: str(self.agent_dirs[name]) for name, env in AGENT_CONFIG_DIR_ENV.items()},
         }
 
     def write_config(self, *, agent_hooks: "str | None") -> None:
-        """Seed this jail's `config.conf`. `None` leaves the key absent,
-        which is the unanswered state a host starts in before anyone has
-        consented on it."""
+        """Seed this jail's `config.conf` with a legacy `agent-hooks`
+        value. `None` leaves the key absent, the state a fresh machine
+        starts in."""
         self.config.parent.mkdir(parents=True, exist_ok=True)
         self.config.write_text("" if agent_hooks is None else f"agent-hooks = {agent_hooks}\n")
 
@@ -157,8 +168,8 @@ class Jail:
         checked here — so absence is jailed by construction, and a
         launch that deliberately drops it (the `roostctl session start`
         shape, which inherits no override) stays inside the fence. What
-        must never happen is a value pointing OUT of the jail, since a
-        raise writes `agent-hooks` through exactly that rule."""
+        must never happen is a value pointing OUT of the jail, since the
+        retire writes `config.conf` through exactly that rule."""
         for key in JAIL_ENV_KEYS:
             value = env.get(key)
             if value is None and key in OPTIONAL_JAIL_ENV_KEYS:
@@ -169,6 +180,17 @@ class Jail:
             assert path.resolve().is_relative_to(self.root), (
                 f"{key}={value} escapes the jail at {self.root}"
             )
+
+    def assert_no_agent_file(self) -> None:
+        """No state record, and nothing of Roost's in any agent's config
+        directory."""
+        assert not self.record.exists(), "the state record was written"
+        for agent, directory in self.agent_dirs.items():
+            if not directory.exists():
+                continue
+            own = AGENT_OWN_STATE.get(agent, set())
+            contents = sorted(p.name for p in directory.iterdir() if p.name not in own)
+            assert contents == [], f"{agent}'s config dir was written: {contents}"
 
     def read_record(self) -> dict:
         return json.loads(self.record.read_text())
@@ -293,11 +315,9 @@ def wait_for_jailed_window(jail: Jail, proc, log: Path) -> None:
     """Block until the jailed UI has a window on screen.
 
     `app.screenshot` is answered only once `window_id` is set, and that
-    happens inside the same `window_opened` handler that decides whether
-    to start the agent-hooks ensure — *before* it returns. So a
-    screenshot that comes back proves the decision has been made, which
-    is what lets the `off` case assert on an empty jail instead of racing
-    a write that was never going to happen."""
+    happens inside the same `window_opened` handler that starts the agent
+    retire — *before* it returns. So a screenshot that comes back proves
+    the retire has been started."""
     sock = jailed_socket(jail)
 
     def windowed() -> bool:

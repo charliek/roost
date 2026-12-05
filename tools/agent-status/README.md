@@ -54,9 +54,10 @@ the captures used:
 | `claude-permission`, `claude-shell`, `claude-interrupt`, `claude-background`, `claude-startup` | `claude --permission-mode default` |
 | `claude-screen-reader` | `claude --permission-mode default`, plus `--env CLAUDE_AX_SCREEN_READER=1` (Claude's OSC 133 marks fire only in Screen Reader Mode) |
 | `codex-permission`, `codex-shell`, `codex-interrupt`, `codex-ctrlz`, `codex-startup` | `codex -s read-only -a on-request` (the flags force an approval prompt) |
-| `grok-permission` (trust prompt, then a turn), `grok-startup` | `grok`, in a fresh untrusted directory |
+| `grok-permission` (trust prompt if any, then a turn), `grok-startup` | `grok`, in a fresh untrusted directory. Grok asks for folder trust only while a user hook file exists (`~/.grok/hooks/*.json`, `~/.claude/settings.json`, `~/.cursor/hooks.json`, …), so the scenario's trust wait is optional. Since Grok 2.0 (the unified CLI) `cursor-agent` and `agent` are the same binary and report the same way |
+| `agy-turn` (trust prompt, then a turn that runs a shell command) | `agy`, in a fresh untrusted directory |
 | `crush-turn` | `crush` |
-| `cursor-startup`, `opencode-startup`, `pi-startup` | `cursor-agent`, `opencode`, `pi` |
+| `cursor-startup`, `opencode-startup`, `pi-startup` | `cursor-agent` (the legacy Cursor CLI, `cursor-agent update --channel cursor`), `opencode`, `pi` |
 
 Cases not covered yet (no capture backed them): Claude Ctrl-Z, Grok
 shell, interrupt, Ctrl-Z and background, Codex background, and startup

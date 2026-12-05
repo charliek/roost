@@ -3154,21 +3154,15 @@ the native popup, which no test op opens, so the op answers
 ### `agent.set_hooks`
 
 Set *this* machine's agent switches — the Agent Integration card's
-Continue and Apply, and `roostctl agent set`'s wire path — and raise
-every connected non-localhost host to at least the same allow-list in
-the same call (plan 064 §3.4). The list is every agent that is on: it is
-written to `agent-integration`, `agent-hooks` is narrowed to the agents
-Roost connects by file, and Cursor's file is wired or unwired to match;
-no file is written for any other agent. UI-socket, like `app.*`: a session socket answers
-`unknown-op`. Unlike [`session.set_agent_hooks`](#sessionset_agent_hooks)
-this op can *lower* the key as well as raise it — it is the path behind
-a user directly at this machine's own keyboard, where
-`session.set_agent_hooks`'s raise-only rule exists only because nobody
-is at the far end's.
+Apply, and `roostctl agent set`'s wire path. The list is every agent
+that is on: it is written to `agent-integration`, and `agent-hooks` is
+written `off`. No agent's file is touched, and no host is told: each
+machine keeps its own switches. UI-socket, like `app.*`: a session
+socket answers `unknown-op`.
 
 Request:
 ```json
-{"id": "21", "op": "agent.set_hooks", "params": {"agents": ["claude", "codex", "cursor"]}}
+{"id": "21", "op": "agent.set_hooks", "params": {"agents": ["claude", "codex"]}}
 ```
 or, to switch every agent off:
 ```json
@@ -3179,14 +3173,9 @@ Response:
 ```json
 {
   "config_path": "/home/charlie/.config/roost/config.conf",
-  "local": {"wired": ["cursor"], "refreshed": [], "removed": [],
-            "skipped": [],
-            "errors": []},
-  "hosts": [
-    {"host": "mac-mini", "result": {"wired": ["cursor"], "refreshed": [],
-                                     "removed": [], "skipped": [], "errors": []}},
-    {"host": "build-box", "error": "connection refused"}
-  ]
+  "local": {"wired": [], "refreshed": [], "removed": [],
+            "skipped": [], "errors": []},
+  "hosts": []
 }
 ```
 
@@ -3195,15 +3184,11 @@ Response:
 blank element, are both `invalid-param`. A name this build has no
 adapter for is **skipped**, not refused: it comes back in
 `local.skipped` with reason `"unknown"` and the rest of the list is
-applied, and an array naming *only* such agents answers `ok` having
-written nothing at all — no key, no dotfile, no host raised. `local`
-is this machine's own install outcome, the same shape
-`session.set_agent_hooks` answers with; `removed` can be non-empty here
-(unlike the session op's), because this is an explicit local set, not a
-raise. `hosts` carries one entry per **connected, non-localhost** saved
-host, in stable connection order — each either the host's own `result`
-(its raise's outcome) or an `error` string for a host that could not be
-asked (not connected, refused the raise, timed out).
+applied. A retired agent (`cursor`) is skipped the same way, with reason
+`"retired"`. An array naming *only* such agents answers `ok` having
+written nothing at all. `local` keeps the install outcome's shape, and
+`hosts` is always empty; both stay so an older client still decodes the
+reply.
 
 `config_path` names the file that holds this machine's
 `agent-integration` key and its `agent-hooks` shadow, for the
@@ -3211,19 +3196,10 @@ confirmation surface to show.
 
 **Test-mode fenced like the install engine's other write paths**: with
 `ROOST_TEST_MODE=1` set and no `ROOST_AGENT_HOOKS_FORCE=1` override,
-the op is refused before the config write — the same fence
-`roost-session`'s agent-hooks install applies, so a test harness cannot
-accidentally wire a real dotfile.
+the op is refused before the config write, so a test harness cannot
+accidentally change a real `config.conf`.
 
-A **localhost** host is never sent the raise, which is why `hosts`
-excludes it: on this machine the UI has already written the key and
-reconciled the files directly, and the session behind a localhost host
-reads that same `config.conf`. Raising it would be the UI raising
-itself — and since a raise can only ever widen, a local "switch codex
-off" would come straight back on that session's next connect.
-
-Served by the UI socket only. The UI links the install engine and does
-the work in process.
+Served by the UI socket only.
 
 ### Command palette (`palette.*`)
 
@@ -3726,17 +3702,13 @@ every other op is available immediately, to every same-UID connection,
 in any order. What Roost's own client actually sends is
 `client.hello` → `session.identify` → `session.set_theme` →
 `events.subscribe`, dialing a [data connection](#data-plane) per tab it
-shows, with `session.set_agent_hooks` queued behind them — not because
-the wire requires that shape, but because each `set_*` op states
-something the session would otherwise guess wrong (its palette, whether
-the user wants agent hooks on this machine), and each is re-stated
-whenever the client's own answer changes. A client that only wants to
-watch runs a shorter sequence — `session.identify` → `events.subscribe` →
-`tab.list` — and never calls the `set_*` ops or attaches at all;
-nothing distinguishes that client from any other at the wire level, it
-simply chose to send less. `set_agent_hooks` is last and off the
-critical path on purpose: it is the only one that touches the
-filesystem, so a client queues it rather than waiting on it.
+shows — not because the wire requires that shape, but because
+`session.set_theme` states something the session would otherwise guess
+wrong (its palette), and is re-stated whenever the client's own answer
+changes. A client that only wants to watch runs a shorter sequence —
+`session.identify` → `events.subscribe` → `tab.list` — and never calls
+the `set_*` ops or attaches at all; nothing distinguishes that client
+from any other at the wire level, it simply chose to send less.
 
 ### Session sockets
 
@@ -4153,7 +4125,9 @@ Answers `shutting-down` once `session.stop` has latched.
 
 ### `session.set_agent_hooks`
 
-Raise the host's switches for the file agents in the connected client's own allow-list (today only Cursor). Same-UID, and every connection is additive: this one writes files under the session user's `$HOME`, and any connected client may send it — the socket's UID check is the only gate.
+Kept for an older client, which sends it after connecting to raise the
+host's agent switches. A current session writes nothing: no agent it
+connects needs a file, and a host keeps its own switches. Same-UID.
 
 Request:
 ```json
@@ -4165,35 +4139,22 @@ Request:
 
 Response:
 ```json
-{"wired": ["cursor"], "refreshed": [], "removed": [],
+{"wired": [], "refreshed": [], "removed": [],
  "skipped": [{"agent": "claude", "reason": "no file needed"},
-             {"agent": "codex", "reason": "not allowed"},
-             {"agent": "grok", "reason": "not allowed"},
-             {"agent": "opencode", "reason": "not allowed"}],
+             {"agent": "cursor", "reason": "no file needed"}],
  "errors": []}
 ```
 
-**Only a file agent is raised.** A host connects every other agent through the tab environment or the agent's own OSC 7501 reports: it is on wherever the host never answered, and an answer given on the host stands, so naming one writes neither its switch nor its config file and comes back as `"no file needed"`. (The same call still wires a file agent the host already allows whose file needs it.) A file agent (today only Cursor) is switched on in the host's `agent-integration`, every other answer there kept, and added to its `agent-hooks` shadow, then wired. Both keys, because the host's next session start narrows the shadow to `agent-integration` and retires the file of any agent that key leaves off.
+Every agent the session knows comes back in `skipped` with `"no file
+needed"`, and a name it does not know with `"unknown"`. `agents` must be
+non-empty and carry no blank element; both are `invalid-param`.
+`skipped[].reason` is free text for the client to show or log verbatim.
+To change a host's switches, run `roostctl agent set --local` on it.
 
-**This op only ever raises the switches, never lowers them (plan 064 §3.3).** The file agents in `agents` are unioned into whatever the host already says — `off`, unanswered, or a narrower list — and the union is what gets wired. There is no wire spelling of "off" or "narrow this" here: a client whose own `agent-hooks` is `off`, or unconfigured, has no allow-list to raise a host with, so it sends this op **not at all**. Switching an agent off on a host stays a deliberate, local act, run by hand on the host itself: `roostctl agent set <list|off> --local`, or an edit of its `agent-integration`. `roostctl agent uninstall cursor` run there takes the file out and switches Cursor off too. `removed` is therefore always empty from this op; the field stays on the reply shape because [`agent.set_hooks`](#agentset_hooks) — an explicit local set, not a raise — can populate it for the *local* machine.
-
-`agents` must be non-empty and carry no blank element; both are `invalid-param`. **A name the host does not recognise is not** — it comes back as `{"agent": "gemini", "reason": "unknown"}` in `skipped`, and the names the host *does* know are wired. [Protocol equality](#versioning) pins one wire generation, not one agent set: a newer Roost can ship an adapter inside the same generation, so refusing the whole raise on an unfamiliar name is what would keep a newly supported agent switched off forever. A list with **no** recognised name at all is a successful, empty run — everything `skipped`, `wired` empty, nothing written, including the key. `skipped[].reason` remains free text for the client to show or log verbatim. `client` is required — it is recorded as `by` in the host's state record, which is what makes two clients of one host tellable apart.
-
-**A name the host cannot wire still survives in its keys.** The raise is a read-modify-write, so an older host asked to widen a key a newer Roost wrote re-emits every token it could not resolve, verbatim: `agent-hooks = claude, gemini` raised with `["cursor"]` reads back `claude, cursor, gemini`, and `agent-integration` keeps `gemini` the same way. Only an explicit local set — [`agent.set_hooks`](#agentset_hooks), `roostctl agent set` — replaces the key outright and drops them, because there the user is looking at the list they just chose. `roostctl agent status` on the host lists such a name as `unknown to this build`.
-
-**`wired` is the toast list, not this call's writes.** It names the agents this host has wired and has never announced to *any* client — the session flips its record's `noticed` for exactly what it reports here, in the same locked write that recorded the wiring, so the sentence "Roost wired agent hooks on ‹host›" appears at most once per agent per host even when two clients connect at the same moment, and including for a wiring done by `roostctl agent ensure` on the host itself. A reconnect, or a second client raising an already-covered list, gets an empty `wired`. `refreshed` *is* this call's writes; two clients raising different allow-lists both win, additively.
-
-**A per-agent failure is reported, never raised.** A `config.toml` the host could not parse, a read-only file, a file that changed underneath the plan: each is an entry in `errors` beside a successful reply, because the wiring is not what the client dialed in for and must not cost it the session it just attached to. Only a whole-run failure — no `$HOME`, an unwritable state record, an install lock another writer held past its deadline — is an error frame (`internal`).
-
-**The install engine holds one advisory lock per home across plan and apply**, so this op can wait behind another writer's run; neither dropping the client's connection nor the client's own 15 s timeout cancels a run already under way on the host. The wait for that lock is itself bounded — a lock nobody releases is a whole-run `internal` failure rather than a request that never answers, because this op holds the mutation barrier [`session.stop`](#sessionstop) waits on.
-
-**A client sends this right after connecting**, with its own config values, because the op is idempotent and a config edit made since the last connect has no other way to reach the host. It is *queued* rather than chained into the connection sequence: an error there fails the whole attempt, and a raise on a network-mounted `$HOME` would hold hydration up behind file I/O nothing is waiting on.
-
-No new authority: any same-UID client can already [`tab.open`](#tabopen) an arbitrary command on the host.
-
-Served only by a session built with an install backend. A session without one answers `not-supported` rather than reporting an empty success; a UI socket answers `unknown-op` like every other `session.*` op.
-
-Answers `shutting-down` once `session.stop` has latched — it is in the latched set deliberately, because entries wired after a stop would point at a `roostctl` reporting to a socket the session is about to unlink.
+Served only by a session built with an install backend. A session
+without one answers `not-supported`; a UI socket answers `unknown-op`
+like every other `session.*` op. Answers `shutting-down` once
+`session.stop` has latched.
 
 ### `session.put_file`
 

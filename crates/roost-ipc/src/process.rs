@@ -181,7 +181,7 @@ pub fn never_stamped(comm: &str) -> bool {
 }
 
 /// What a process's short name says it is: `(comm, agent)`.
-const NAMED: [(&str, &str); 7] = [
+const NAMED: [(&str, &str); 8] = [
     ("claude", "claude"),
     ("codex", "codex"),
     ("opencode", "opencode"),
@@ -189,6 +189,7 @@ const NAMED: [(&str, &str); 7] = [
     ("grok", "grok"),
     ("crush", "crush"),
     ("pi", "pi"),
+    ("agy", "antigravity"),
 ];
 
 /// The directories an agent's script is installed under — an npm
@@ -376,6 +377,7 @@ mod tests {
             ("grok", "grok"),
             ("crush", "crush"),
             ("pi", "pi"),
+            ("agy", "antigravity"),
         ] {
             assert_eq!(identify(comm, &none), Some(agent), "{comm}");
         }

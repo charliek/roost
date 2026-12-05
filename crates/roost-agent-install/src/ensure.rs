@@ -1,37 +1,29 @@
-//! `ensure`, `reconcile`, `raise`, `install`, `uninstall`, `set_hooks`,
-//! `status` — the things the callers actually do.
+//! `install`, `uninstall`, `set_hooks`, `status` — the explicit verbs.
+//!
+//! Nothing here runs on its own any more: since DL-38 no agent is
+//! connected by a file Roost writes, so there is no startup ensure and
+//! no host raise. What is left is what a person asks for by name —
+//! write or remove an agent's entries, set the switches — and the
+//! read-only status every surface renders.
 //!
 //! Each writer takes the lock, plans every agent it is responsible for,
 //! applies what it planned, and updates the record — in that order,
 //! once, under one lock. Planning inside the lock is the point: an
-//! atomic rename stops a torn file, but two ensures that both *read*
+//! atomic rename stops a torn file, but two writers that both *read*
 //! before either *wrote* would still lose one of the two writes.
 //!
 //! [`ConfigLock`] is **not re-entrant**: `flock` belongs to the open
 //! file description, so a second acquire on the same path blocks even
 //! inside this process. Every entry point here is therefore a thin
-//! wrapper that takes the lock once and hands the guard to a `*_locked`
-//! worker; nothing below that line locks again, and the key is written
-//! through [`roost_ui_model::config::set_key_locked`], which will not
-//! compile without a guard.
-//!
-//! # What decides policy, and what does not
-//!
-//! The wiring entries other than [`ensure`] take a [`Mode`] their caller
-//! resolved — the UI, the CLI and a host session each hold it from
-//! somewhere different. Everything that reads or writes the
-//! `agent-hooks` key does so **inside the lock**, against
-//! [`Home::config_path`]: the key and the files it authorises have to
-//! move together, or an `install` could lose a concurrent `raise` and a
-//! startup [`ensure`] could wire what an `uninstall` had just taken
-//! back.
+//! wrapper that takes the lock once; nothing below that line locks
+//! again, and the keys are written through
+//! [`roost_ui_model::config::set_key_locked`], which will not compile
+//! without a guard.
 
 use std::path::PathBuf;
 
-use roost_agent::{Agent, ALL_AGENTS};
-use roost_ui_model::config::{
-    AgentHooks, AgentIntegration, AgentSwitches, ConfigLock, RoostConfig,
-};
+use roost_agent::{every_agent, Agent, ALL_AGENTS};
+use roost_ui_model::config::{AgentHooks, ConfigLock, RoostConfig};
 
 use crate::command::INTEGRATION_VERSION;
 use crate::error::{AgentError, AgentSkip, AgentWarning, InstallError, SkipReason};
@@ -40,17 +32,15 @@ use crate::plan::{apply, Guard, InstallPlan, Intent};
 use crate::state::{self, Record};
 use crate::{claude, codex, cursor, grok, opencode};
 
-/// Which agents Roost may wire on this machine.
+/// A set of agent switches, or every agent off.
 ///
-/// The resolved `agent-hooks` key, minus its third state: `Ask` never
-/// reaches this crate, because "nobody has answered yet" is not an
-/// instruction to write or to remove anything. Callers resolve it
-/// (usually to "do nothing at all") before they get here — which is also
-/// why there is no `Default`: there is no safe default, so the caller
-/// has to say.
+/// What `roostctl agent set` and the Agent Integration card hand to
+/// [`set_hooks`], and what [`status`] reports each agent against. It is
+/// also the resolved legacy `agent-hooks` key, minus its third state:
+/// `Ask` is "nobody has answered", which is not an instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
-    /// The agents the user consented to, in [`ALL_AGENTS`] order.
+    /// The agents switched on, in [`ALL_AGENTS`] order.
     Allow(Vec<Agent>),
     Off,
 }
@@ -70,8 +60,7 @@ impl Mode {
     ///
     /// An empty allow-list spells `off`, not an empty value: an empty
     /// value parses back as `Ask`, which would turn "the user switched
-    /// every agent off" into "nobody has answered" and bring the consent
-    /// dialog back on the next launch.
+    /// every agent off" into "nobody has answered".
     pub fn to_config(&self) -> AgentHooks {
         match self {
             Mode::Allow(agents) if agents.is_empty() => AgentHooks::Off,
@@ -83,78 +72,28 @@ impl Mode {
     fn allows(&self, agent: Agent) -> bool {
         matches!(self, Mode::Allow(agents) if agents.contains(&agent))
     }
-
-    /// Why an agent this mode does not name was left where it was.
-    fn left_alone(&self) -> SkipReason {
-        match self {
-            Mode::Off => SkipReason::ModeOff,
-            Mode::Allow(_) => SkipReason::NotAllowed,
-        }
-    }
 }
 
-/// Config names to agents, in [`ALL_AGENTS`] order.
+/// Config names to agents, in [`roost_agent::every_agent`] order.
 ///
 /// The parser has already split the names it could not resolve out into
 /// [`AgentHooks::unknown`], so there is nothing to drop here: this sees
 /// only names that answer to an agent.
 fn allowed_from(names: &[String]) -> Vec<Agent> {
-    ALL_AGENTS
-        .into_iter()
+    every_agent()
         .filter(|agent| names.iter().any(|name| name == agent.source()))
         .collect()
-}
-
-/// The agents `hooks` allows, in [`ALL_AGENTS`] order. `Off` and an
-/// unanswered key both allow nothing.
-fn allowed_in(hooks: &AgentHooks) -> Vec<Agent> {
-    match hooks {
-        AgentHooks::Allow { agents, .. } => allowed_from(agents),
-        AgentHooks::Off | AgentHooks::Ask => Vec::new(),
-    }
-}
-
-/// `hooks` rewritten to allow exactly `agents`, still carrying whatever
-/// it said that this build cannot name.
-///
-/// Every key this crate writes is a read-modify-write, so a token
-/// dropped here is a name erased off the user's disk — see
-/// [`AgentHooks`]'s own doc.
-fn allowing(hooks: &AgentHooks, agents: &[Agent]) -> AgentHooks {
-    AgentHooks::Allow {
-        agents: agents.iter().map(|a| a.source().to_string()).collect(),
-        unknown: hooks.unknown().to_vec(),
-    }
-}
-
-/// Who flips the state record's `noticed` flag for what a run reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Notice {
-    /// The caller shows the toast and then calls [`crate::mark_noticed`].
-    /// The order is deliberate on a machine with a screen: a crash
-    /// between the two loses the toast rather than repeating it (plan
-    /// 046 §3.3).
-    #[default]
-    Caller,
-    /// This run flips it, in the same record write that recorded the
-    /// wiring. A host has no screen and no second step — it reports
-    /// `wired` in an op reply it cannot take back — so the flag has to
-    /// move under the same lock that decided it. Flipping afterwards
-    /// re-acquires the lock, and two clients connecting at once would
-    /// both read the agent as unannounced and both be told (§3.3: "on a
-    /// host the session flips `noticed` itself when it reports `wired`").
-    Here,
 }
 
 /// Resolve a wire message's agent names against the agents this crate
 /// can wire: the ones it recognises, and the spellings it does not.
 ///
 /// The unknown half is returned rather than dropped because every
-/// caller has something to say about it, and they do not agree on what:
-/// the two wire ops report it as a `skipped` entry and act on the rest
-/// (plan 065 §3.1), `roostctl agent set` refuses the whole list. What
-/// none of them may do is drop it silently — that is a Roost that
-/// behaves differently with nothing to say why.
+/// caller has something to say about it: the wire ops report it as a
+/// `skipped` entry and act on the rest (plan 065 §3.1), `roostctl agent
+/// set` refuses the whole list. What none of them may do is drop it
+/// silently — that is a Roost that behaves differently with nothing to
+/// say why.
 pub fn resolve_names<'a>(names: impl IntoIterator<Item = &'a str>) -> (Vec<Agent>, Vec<String>) {
     let mut known = Vec::new();
     let mut unknown = Vec::new();
@@ -172,8 +111,7 @@ pub fn resolve_names<'a>(names: impl IntoIterator<Item = &'a str>) -> (Vec<Agent
     (known, unknown)
 }
 
-/// The agent names [`resolve_names`] accepts, for a caller's error
-/// message.
+/// The agent names a switch list accepts, for a caller's error message.
 pub fn agent_names() -> String {
     ALL_AGENTS
         .iter()
@@ -182,26 +120,11 @@ pub fn agent_names() -> String {
         .join(", ")
 }
 
-/// What one `ensure` / `install` / `uninstall` did.
+/// What one `install` / `uninstall` did.
 #[derive(Debug, Default)]
 pub struct Outcome {
     /// Wired for the first time **in this run**.
     pub wired: Vec<Agent>,
-    /// Wired on this machine and never announced — every record entry
-    /// whose `noticed` is false, after this run's writes. **This is the
-    /// toast list**, and it is deliberately not [`Self::wired`]: what
-    /// the user has been told is a property of the machine, not of the
-    /// run that happens to be looking (plan 046 §3.3).
-    ///
-    /// Two cases `wired` gets wrong, and this one gets right. The Mac
-    /// app wires through `roostctl` and has no transient status surface,
-    /// so it leaves `noticed` false for the first iced launch to say —
-    /// which that launch would classify as `current` and never mention.
-    /// And a `mark_noticed` that fails leaves the flag false, which is
-    /// the whole retry the design promises.
-    ///
-    /// Only ever set by [`ensure`]; the explicit verbs do not toast.
-    pub unnoticed: Vec<Agent>,
     /// Already wired, brought up to the current integration version.
     pub refreshed: Vec<Agent>,
     /// Wired and current; nothing to do.
@@ -250,19 +173,16 @@ pub struct Status {
     /// True when a fresh `plan` would make no edits.
     pub up_to_date: bool,
     pub noticed: bool,
-    /// Whether the resolved `agent-hooks` key names this agent. A caller
-    /// holding `Ask` — nobody has answered the consent dialog — passes
-    /// `Mode::Allow(vec![])`: nothing is allowed until the user says so.
+    /// Whether the `mode` [`status`] was given names this agent.
     pub allowed: bool,
-    /// The files this agent's install owns or merges into — what the Mac
-    /// consent sheet names before the user answers, and what an
-    /// uninstall touches. Two of them for codex.
+    /// The files this agent's entries live in — what an uninstall
+    /// touches. Two of them for codex.
     pub files: Vec<std::path::PathBuf>,
     pub skipped: Option<SkipReason>,
     pub warnings: Vec<crate::error::Warning>,
     /// Switched on in `agent-integration` (or the legacy answer while
     /// that key is absent): what the tab environment and the settings
-    /// card go by. [`Self::allowed`] is the file shadow.
+    /// card go by. Never true for a retired agent.
     pub on: bool,
     /// What the retire did for this agent, with the entries it left.
     pub retired: Option<crate::retire::Retired>,
@@ -300,7 +220,8 @@ fn plan_for(agent: Agent, home: &Home, intent: Intent) -> Result<InstallPlan, In
 ///
 /// The public half of the plan/apply split: callers that want to *see*
 /// the edits — a dry run, a doctor check — use this and never call
-/// [`apply`].
+/// [`apply`]. `Off` plans the removal; an agent `mode` does not name, or
+/// one that is not installed, plans nothing and says why.
 pub fn plan(agent: Agent, home: &Home, mode: &Mode) -> Result<InstallPlan, InstallError> {
     match mode {
         Mode::Off => plan_for(agent, home, Intent::Uninstall),
@@ -318,243 +239,29 @@ pub fn plan(agent: Agent, home: &Home, mode: &Mode) -> Result<InstallPlan, Insta
     }
 }
 
-/// What the UIs run at startup: wire and refresh what the user allowed,
-/// and **never take anything out**.
+/// Set the agent switches to exactly `mode`: `agent-integration` names
+/// every agent that is on, and `agent-hooks` — the key an older Roost
+/// wires from — says `off`, so no older build puts back an entry the
+/// retire took out. No agent file is touched. Returns whether
+/// `config.conf` changed.
 ///
-/// The no-unwire half is load-bearing (plan 046 C7, plan 064 §3.2). A
-/// startup that reconciled downward would strip a developer's real
-/// entries the moment an e2e lane ran without `ROOST_TEST_MODE`, and it
-/// would turn "I have not said yes yet" into a removal nobody asked for.
-/// Under `agent-hooks = off` it therefore writes nothing at all and
-/// reports every agent as [`SkipReason::ModeOff`]; [`reconcile`] is the
-/// explicit verb that does take entries back out.
-///
-/// **It reads the key itself, inside the lock**, rather than taking a
-/// [`Mode`] its caller resolved. Every caller here is a *launch*, and a
-/// launch reads config, opens a window and only then gets to this — a
-/// window wide enough for `roostctl agent uninstall` to have answered
-/// the key in between, whose consent this would then re-wire. Resolving
-/// under the lock means the answer acted on is the answer on disk. An
-/// unanswered key (`ask`) is not an instruction to write anything, so it
-/// returns an empty outcome.
-pub fn ensure(home: &Home, by: &str, guard: Guard) -> Result<Outcome, InstallError> {
+/// `mode.to_config()` and not a union: this *replaces* the switches, so
+/// a token this build cannot name goes with the rest of the old value.
+/// The user is looking at the list they just chose.
+pub fn set_hooks(home: &Home, mode: &Mode, guard: Guard) -> Result<bool, InstallError> {
     guard.check()?;
     let lock = home.config_lock()?;
-    let Some(mode) = Mode::from_config(&read_hooks(home)?) else {
-        return Ok(Outcome::default());
-    };
-    wire_locked(home, &mode, by, guard, Notice::Caller, &lock)
-}
-
-/// Bring this machine's files in line with `mode`, both ways.
-///
-/// `Allow` wires and refreshes the [`FILE_AGENTS`] it names and
-/// **unwires what it does not** — for every agent present on disk or
-/// named in the record, so a machine whose `~/.config/roost` was wiped
-/// still comes clean. `Off`
-/// unwires all of them. With nothing to remove it writes nothing.
-///
-/// What `roostctl agent ensure` and the consent dialog's Apply run. The
-/// difference from [`ensure`] is the one sentence above: this is the
-/// path a hand-lowered `agent-hooks` key gets reconciled downward on.
-pub fn reconcile(
-    home: &Home,
-    mode: &Mode,
-    by: &str,
-    guard: Guard,
-) -> Result<Outcome, InstallError> {
-    guard.check()?;
-    let lock = home.config_lock()?;
-    reconcile_locked(home, mode, by, guard, &ALL_AGENTS, &lock)
-}
-
-/// The agents this build still delivers by file. Every other agent's
-/// entries are the retire's to take out, by its strict rule
-/// ([`crate::retire`]), never [`reconcile`]'s looser one.
-pub const FILE_AGENTS: [Agent; 1] = [Agent::Cursor];
-
-/// [`reconcile`] for [`FILE_AGENTS`] only: what `roostctl agent ensure`
-/// runs after the retire.
-pub fn reconcile_file_agents(
-    home: &Home,
-    mode: &Mode,
-    by: &str,
-    guard: Guard,
-) -> Result<Outcome, InstallError> {
-    guard.check()?;
-    let lock = home.config_lock()?;
-    reconcile_locked(home, mode, by, guard, &FILE_AGENTS, &lock)
-}
-
-/// Switch the file agents among `agents` on — never removing — then wire
-/// them.
-///
-/// What a connecting client is allowed to do to a host (plan 064 §3.3).
-/// A raise is additive against whatever the host already says, `off` and
-/// `ask` included, because a host has no screen to ask on and the client
-/// in front of the user is the only authority there is. It never removes,
-/// so a second client — or an agent somebody wired by hand — survives a
-/// raise it was not named in.
-///
-/// Only a file agent is raised. Every other agent is on wherever the
-/// host never answered and stays as answered where it did, so a raise of
-/// one writes nothing and is reported as needing no file. The raise of
-/// a file agent lands in `agent-integration` as well as the shadow: the
-/// next session start narrows the shadow to that key, and retires the
-/// file of an agent the key does not switch on.
-///
-/// One thing differs from [`ensure`], and it follows from the caller
-/// being remote: the run flips `noticed` itself, in the same record
-/// write — see [`Notice::Here`].
-pub fn raise(
-    home: &Home,
-    agents: &[Agent],
-    by: &str,
-    guard: Guard,
-) -> Result<Outcome, InstallError> {
-    guard.check()?;
-    let lock = home.config_lock()?;
-    let by_file: Vec<Agent> = agents
-        .iter()
-        .copied()
-        .filter(|agent| home.wires_by_file(*agent))
-        .collect();
-    let (key, wrote) = widen(home, &by_file, &lock)?;
-    let in_key = key.as_ref().map(allowed_in).unwrap_or_default();
-    let mode = Mode::Allow(
-        ALL_AGENTS
-            .into_iter()
-            .filter(|agent| in_key.contains(agent) || agents.contains(agent))
-            .collect(),
-    );
-    let mut outcome =
-        wire_locked(home, &mode, by, guard, Notice::Here, &lock).map_err(|source| match &key {
-            Some(key) => after_key(key, source),
-            None => source,
-        })?;
-    outcome.wrote |= wrote;
-    Ok(outcome)
-}
-
-/// What [`set_hooks`] writes for `mode`: `agent-integration` names
-/// every agent that is on, whatever its delivery, and `agent-hooks`
-/// becomes the shadow older builds and the file `ensure` read, the agents
-/// this build delivers by file (or `off`), so neither puts back an entry
-/// the retire took out.
-pub fn keys_for(home: &Home, mode: &Mode) -> (String, AgentHooks) {
     let integration = crate::retire::integration_from(&mode.to_config());
-    let shadow = match mode {
-        Mode::Allow(agents) => Mode::Allow(
-            agents
-                .iter()
-                .copied()
-                .filter(|agent| home.wires_by_file(*agent))
-                .collect(),
-        ),
-        Mode::Off => Mode::Off,
-    };
-    (integration, shadow.to_config())
-}
-
-/// Set the agent keys to exactly `mode` ([`keys_for`]), then bring this
-/// machine's files in line with it.
-///
-/// The keys are written **first and under the same lock**: a partial
-/// reconcile leaves the permission durable (a later `roostctl agent
-/// ensure` retries what failed), where a key written afterwards would be
-/// lost by every failure and by any concurrent [`raise`]. A key that
-/// cannot be written is an error and nothing else happens — no agent
-/// file is touched. A failure after it is [`InstallError::AfterKey`].
-pub fn set_hooks(
-    home: &Home,
-    mode: &Mode,
-    by: &str,
-    guard: Guard,
-) -> Result<Outcome, InstallError> {
-    guard.check()?;
-    let lock = home.config_lock()?;
-    // `mode.to_config()` and not a union: this op *replaces* the key, so
-    // a token this build cannot name goes with the rest of the old value.
-    // That is the difference between an explicit local answer and a
-    // raise — the user is looking at the list they just chose.
-    let (integration, desired) = keys_for(home, mode);
     let current = read_hooks(home)?;
     let wrote = write_integration(home, &integration, &lock)?;
-    let after = || -> Result<Outcome, InstallError> {
-        let wrote = write_hooks(home, &current, &desired, &lock)?;
-        let mut outcome = reconcile_locked(home, mode, by, guard, &FILE_AGENTS, &lock)?;
-        outcome.wrote |= wrote;
-        Ok(outcome)
-    };
-    let mut outcome = after().map_err(|source| InstallError::AfterKey {
-        name: "agent-integration",
-        key: integration,
-        source: Box::new(source),
-    })?;
-    outcome.wrote |= wrote;
-    Ok(outcome)
-}
-
-/// `source`, from a run whose key write had already returned `Ok` —
-/// including one that found the key already saying `key` and wrote
-/// nothing, because the key is on disk either way.
-fn after_key(key: &AgentHooks, source: InstallError) -> InstallError {
-    match key.to_config_value() {
-        Some(key) => InstallError::AfterKey {
-            name: "agent-hooks",
-            key,
+    let shadow = write_hooks(home, &current, &AgentHooks::Off, &lock).map_err(|source| {
+        InstallError::AfterKey {
+            name: "agent-integration",
+            key: integration,
             source: Box::new(source),
-        },
-        // `Ask` has no spelling, so there is no key on disk to name.
-        None => source,
-    }
-}
-
-fn wire_locked(
-    home: &Home,
-    mode: &Mode,
-    by: &str,
-    guard: Guard,
-    notice: Notice,
-    lock: &ConfigLock,
-) -> Result<Outcome, InstallError> {
-    let (mut record, mut outcome) = start(home)?;
-    for agent in ALL_AGENTS {
-        if mode.allows(agent) {
-            wire_file_agent(home, agent, by, guard, &mut record, &mut outcome);
-        } else {
-            outcome.skipped.push(AgentSkip {
-                agent,
-                reason: mode.left_alone(),
-            });
         }
-    }
-    finish(home, record, outcome, notice, lock)
-}
-
-fn reconcile_locked(
-    home: &Home,
-    mode: &Mode,
-    by: &str,
-    guard: Guard,
-    only: &[Agent],
-    lock: &ConfigLock,
-) -> Result<Outcome, InstallError> {
-    let (mut record, mut outcome) = start(home)?;
-    let targets = unwire_targets(home, &record);
-    for agent in only.iter().copied() {
-        if mode.allows(agent) {
-            wire_file_agent(home, agent, by, guard, &mut record, &mut outcome);
-        } else if targets.contains(&agent) {
-            unwire_one(home, agent, guard, &mut record, &mut outcome);
-        } else {
-            outcome.skipped.push(AgentSkip {
-                agent,
-                reason: mode.left_alone(),
-            });
-        }
-    }
-    finish(home, record, outcome, Notice::Caller, lock)
+    })?;
+    Ok(wrote || shadow)
 }
 
 /// The record, plus an [`Outcome`] carrying anything reading it had to
@@ -573,48 +280,15 @@ fn start(home: &Home) -> Result<(Record, Outcome), InstallError> {
     Ok((record, outcome))
 }
 
-/// The toast list, the `noticed` flip that goes with it, and the record
-/// write that makes both durable — in one place, so every entry point
-/// spends a notice the same way.
-fn finish(
-    home: &Home,
-    mut record: Record,
-    mut outcome: Outcome,
-    notice: Notice,
-    _lock: &ConfigLock,
-) -> Result<Outcome, InstallError> {
-    outcome.unnoticed = unnoticed(&record);
-    if notice == Notice::Here {
-        for agent in &outcome.unnoticed {
-            if let Some(entry) = record.get_mut(agent.source()) {
-                entry.noticed = true;
-            }
-        }
-    }
-    outcome.wrote |= state::save(home, &record)?;
+fn finish(home: &Home, record: &Record, mut outcome: Outcome) -> Result<Outcome, InstallError> {
+    outcome.wrote |= state::save(home, record)?;
     Ok(outcome)
 }
 
-/// Every agent the record says is wired and has never been announced.
-///
-/// Read off the record rather than off this run's `wired` list, which is
-/// the difference between "Roost has told you about this agent" and
-/// "this particular process is the one that wired it". See
-/// [`Outcome::unnoticed`].
-fn unnoticed(record: &Record) -> Vec<Agent> {
-    ALL_AGENTS
-        .into_iter()
-        .filter(|agent| state::entry(record, *agent).is_some_and(|entry| !entry.noticed))
-        .collect()
-}
-
-/// Wire exactly these agents, and say so in the `agent-hooks` key.
-///
-/// `agent install <name>` is an explicit instruction, and explicit wins:
-/// a user who has turned `agent-hooks` off and then asks for one agent
-/// gets that agent — and gets the key unioned with it, so the next
-/// startup [`ensure`] does not treat what they just asked for as
-/// unconsented. The union never removes, exactly as [`raise`]'s does.
+/// Wire exactly these agents. Explicit, so it writes whatever the
+/// switches say: an agent outside Roost tabs, or the legacy Cursor CLI,
+/// which only a hooks file reaches. The retire does not take these out
+/// again; it reports them as `came_back`.
 pub fn install(
     home: &Home,
     agents: &[Agent],
@@ -622,50 +296,29 @@ pub fn install(
     guard: Guard,
 ) -> Result<Outcome, InstallError> {
     guard.check()?;
-    let lock = home.config_lock()?;
-    let (_, wrote) = widen(home, agents, &lock)?;
+    let _lock = home.config_lock()?;
     let (mut record, mut outcome) = start(home)?;
-    outcome.wrote |= wrote;
     for agent in agents {
         wire_one(home, *agent, by, guard, &mut record, &mut outcome);
     }
-    finish(home, record, outcome, Notice::Caller, &lock)
+    finish(home, &record, outcome)
 }
 
-/// Take Roost's entries back out of exactly these agents, narrow the
-/// `agent-hooks` key to match, and switch the file agents among them off
-/// in `agent-integration`, or the next start would wire them again.
-///
-/// Narrowing is the mirror of [`install`]'s union, with one asymmetry:
-/// an unanswered key (`ask`) is left unanswered rather than rewritten as
-/// "everything except this one", which would be a consent the user never
-/// gave. Uninstalling *every* agent is the exception — that is an answer,
-/// and it is written as `off` so the dialog does not come back asking
-/// again. An agent connected without a file keeps its switch: it has no
-/// entries for an uninstall to be about.
+/// Take Roost's entries back out of exactly these agents, wherever the
+/// record says they were written. The switches are left alone: an agent
+/// connected without a file has nothing an uninstall is about.
 pub fn uninstall(home: &Home, agents: &[Agent], guard: Guard) -> Result<Outcome, InstallError> {
     guard.check()?;
-    let lock = home.config_lock()?;
-    let by_file: Vec<Agent> = agents
-        .iter()
-        .copied()
-        .filter(|agent| home.wires_by_file(*agent))
-        .collect();
-    let switched = switch_off(home, &by_file, &lock)?;
-    let current = read_hooks(home)?;
-    let wrote = match narrowed(&current, agents) {
-        Some(narrowed) => write_hooks(home, &current, &narrowed, &lock)?,
-        None => false,
-    };
+    let _lock = home.config_lock()?;
     let (mut record, mut outcome) = start(home)?;
-    outcome.wrote |= wrote || switched;
     for agent in agents {
         unwire_one(home, *agent, guard, &mut record, &mut outcome);
     }
-    finish(home, record, outcome, Notice::Caller, &lock)
+    finish(home, &record, outcome)
 }
 
-/// Read-only: what `roostctl agent status` and doctor render.
+/// Read-only: what `roostctl agent status` and doctor render, one row
+/// per agent with an adapter, retired agents last.
 pub fn status(home: &Home, mode: &Mode) -> Result<Vec<Status>, InstallError> {
     let (record, _) = state::load(home)?;
     // Unreadable tombstones cost only the `retired` and `came_back`
@@ -677,8 +330,7 @@ pub fn status(home: &Home, mode: &Mode) -> Result<Vec<Status>, InstallError> {
     // An unreadable config may say `off`, as the tab environment reads it.
     let switches = crate::retire::switches(home)
         .unwrap_or_else(|_| roost_ui_model::config::AgentSwitches::all_off());
-    ALL_AGENTS
-        .into_iter()
+    every_agent()
         .map(|agent| {
             let entry = state::entry(&record, agent);
             let present = home.is_present(agent);
@@ -708,7 +360,7 @@ pub fn status(home: &Home, mode: &Mode) -> Result<Vec<Status>, InstallError> {
                     None => Some(SkipReason::NotPresent),
                 },
                 warnings: plan.map(|p| p.warnings).unwrap_or_default(),
-                on: switches.on(agent),
+                on: ALL_AGENTS.contains(&agent) && switches.on(agent),
                 retired: tombstones.get(agent.source()).cloned(),
                 came_back: present && crate::retire::came_back(home, agent, &tombstones),
             })
@@ -721,8 +373,7 @@ pub fn status(home: &Home, mode: &Mode) -> Result<Vec<Status>, InstallError> {
 ///
 /// An absent `config.conf` is `Ask`, like an absent key. Anything else
 /// the filesystem says is returned: a config Roost cannot read is a
-/// config it must not overwrite, because the union it would compute is
-/// a guess at what the user consented to.
+/// config it must not overwrite.
 fn read_hooks(home: &Home) -> Result<AgentHooks, InstallError> {
     let path = home.config_path();
     match std::fs::read_to_string(path) {
@@ -733,13 +384,9 @@ fn read_hooks(home: &Home) -> Result<AgentHooks, InstallError> {
 }
 
 /// Write `desired` into the `agent-hooks` key — unless `current`, the
-/// key as it stands, already says exactly that, because this runs on
-/// every host connect and rewriting the user's `config.conf` to the
-/// bytes it already holds is churn they would see in a dotfile diff.
-///
-/// `current` is a parameter rather than a [`read_hooks`] call because
-/// every caller has just read it to work out `desired`, and re-parsing
-/// repeats every warning the config's other keys emit.
+/// key as it stands, already says exactly that: rewriting the user's
+/// `config.conf` to the bytes it already holds is churn they would see
+/// in a dotfile diff.
 fn write_hooks(
     home: &Home,
     current: &AgentHooks,
@@ -752,7 +399,7 @@ fn write_hooks(
     let path = home.config_path();
     let value = desired
         .to_config_value()
-        .expect("a Mode is never Ask, and only Ask has no config value");
+        .expect("only Ask has no config value, and it is never written");
     roost_ui_model::config::set_key_locked(lock, path, "agent-hooks", &value)
         .map_err(|e| InstallError::io(path, e))?;
     Ok(true)
@@ -768,194 +415,6 @@ fn write_integration(home: &Home, value: &str, lock: &ConfigLock) -> Result<bool
     roost_ui_model::config::set_key_locked(lock, path, "agent-integration", value)
         .map_err(|e| InstallError::io(path, e))?;
     Ok(true)
-}
-
-/// The `agent-hooks` key widened by `agents` and written back — the
-/// shared half of [`raise`] and [`install`], and the reason both are
-/// additive. Returns the key the write step settled on (`None` when
-/// there was nothing to write) and whether the file changed.
-fn widen(
-    home: &Home,
-    agents: &[Agent],
-    lock: &ConfigLock,
-) -> Result<(Option<AgentHooks>, bool), InstallError> {
-    let by_file: Vec<Agent> = agents
-        .iter()
-        .copied()
-        .filter(|agent| home.wires_by_file(*agent))
-        .collect();
-    let switched = switch_on(home, &by_file, lock)?;
-    let current = read_hooks(home)?;
-    let widened = union(&current, agents);
-    // A union that allows nothing writes nothing. Widening is the only
-    // thing these two callers may do to the key, and an empty union can
-    // only mean the key allowed nothing and nothing was asked for —
-    // writing then would spell that as `off`, which is a *lowering* of
-    // an unanswered key nobody requested.
-    if allowed_in(&widened).is_empty() {
-        return Ok((None, switched));
-    }
-    let wrote = write_hooks(home, &current, &widened, lock)?;
-    Ok((Some(widened), wrote || switched))
-}
-
-/// Switch `agents` on in `agent-integration`, keeping every other answer
-/// it gives, and every name this build cannot resolve.
-///
-/// Before the shadow is widened, because an absent `agent-integration`
-/// starts from the legacy answer, exactly as the retire's carry-over
-/// would spell it. Writes nothing when every agent is already on.
-fn switch_on(home: &Home, agents: &[Agent], lock: &ConfigLock) -> Result<bool, InstallError> {
-    let switches = crate::retire::switches(home)?;
-    if agents.iter().all(|agent| switches.on(*agent)) {
-        return Ok(false);
-    }
-    let mut tokens = tokens_without(switches, agents);
-    tokens.extend(agents.iter().map(|agent| agent.source().to_string()));
-    write_integration(home, &tokens.join(", "), lock)
-}
-
-/// [`switch_on`]'s mirror. Each agent is written as `-name` even where
-/// that is its default: an empty value reads as an absent key, which
-/// hands the decision back to a legacy `agent-hooks` answer.
-fn switch_off(home: &Home, agents: &[Agent], lock: &ConfigLock) -> Result<bool, InstallError> {
-    let switches = crate::retire::switches(home)?;
-    if agents.iter().all(|agent| !switches.on(*agent)) {
-        return Ok(false);
-    }
-    let mut tokens = tokens_without(switches, agents);
-    tokens.extend(agents.iter().map(|agent| format!("-{}", agent.source())));
-    write_integration(home, &tokens.join(", "), lock)
-}
-
-/// `agent-integration`'s tokens, with none naming `agents`. An absent
-/// key starts from the legacy answer, as the retire's carry-over would
-/// spell it.
-fn tokens_without(switches: AgentSwitches, agents: &[Agent]) -> Vec<String> {
-    let base = match switches.integration {
-        Some(integration) => Some(integration),
-        None if crate::retire::answered(&switches) => {
-            AgentIntegration::parse(&crate::retire::integration_from(&switches.legacy))
-        }
-        None => None,
-    };
-    match base {
-        None => Vec::new(),
-        Some(AgentIntegration::Off) => {
-            let none = AgentHooks::Allow {
-                agents: Vec::new(),
-                unknown: Vec::new(),
-            };
-            vec![crate::retire::integration_from(&none)]
-        }
-        Some(AgentIntegration::Set(set)) => set
-            .into_iter()
-            .filter(|(name, _)| Agent::parse(name).is_none_or(|agent| !agents.contains(&agent)))
-            .map(|(name, on)| if on { name } else { format!("-{name}") })
-            .collect(),
-    }
-}
-
-/// `hooks` widened by `agents`, in [`ALL_AGENTS`] order.
-///
-/// `Off` and `Ask` both widen to exactly `agents` (plan 064 §3.3): a
-/// client that says "wire claude" on a host whose key says `off` is
-/// answering the question the host cannot ask, and the alternative —
-/// treating `off` as a veto no remote client can lift — leaves that
-/// client with no way to say yes at all.
-fn union(hooks: &AgentHooks, agents: &[Agent]) -> AgentHooks {
-    let current = allowed_in(hooks);
-    let widened: Vec<Agent> = ALL_AGENTS
-        .into_iter()
-        .filter(|agent| current.contains(agent) || agents.contains(agent))
-        .collect();
-    if widened.is_empty() {
-        return AgentHooks::Ask;
-    }
-    allowing(hooks, &widened)
-}
-
-/// `hooks` with `agents` taken out of it, or `None` to leave the key
-/// exactly as it is. See [`uninstall`] for why `ask` survives a partial
-/// uninstall and not a total one.
-///
-/// A *partial* narrowing keeps what this build cannot name — the user
-/// took one agent out, not every agent a newer Roost knows. A **total**
-/// one drops those names with the rest: an `off` key carrying names
-/// beside it would not parse back as `off`, and "take every agent out"
-/// is an answer about all of them.
-fn narrowed(hooks: &AgentHooks, agents: &[Agent]) -> Option<AgentHooks> {
-    if ALL_AGENTS.iter().all(|agent| agents.contains(agent)) {
-        return Some(AgentHooks::Off);
-    }
-    let AgentHooks::Allow {
-        agents: names,
-        unknown,
-    } = hooks
-    else {
-        return None;
-    };
-    let kept: Vec<Agent> = allowed_from(names)
-        .into_iter()
-        .filter(|agent| !agents.contains(agent))
-        .collect();
-    if !kept.is_empty() {
-        return Some(allowing(hooks, &kept));
-    }
-    if unknown.is_empty() {
-        return Some(AgentHooks::Off);
-    }
-    // The last name this build knows is gone, but the user asked about
-    // *that* agent — not about the one a newer Roost put here — so the
-    // unknown names are written on their own rather than replaced by
-    // `off`, which would erase them (#486's data loss, one layer down).
-    //
-    // The cost is deliberate: an all-unknown value parses back as `Ask`,
-    // not `Allow`, so the consent dialog raises again. That is the honest
-    // reading of the state it describes — this build now allows nothing
-    // and is holding a name it cannot wire — and a newer build that
-    // knows the name still finds it.
-    Some(AgentHooks::Allow {
-        agents: Vec::new(),
-        unknown: unknown.clone(),
-    })
-}
-
-/// Everything `off` has to clean: what is installed now, plus what the
-/// record says Roost has touched. Either list alone leaves a case
-/// behind — an agent uninstalled since, or a record lost with
-/// `~/.config/roost`.
-fn unwire_targets(home: &Home, record: &Record) -> Vec<Agent> {
-    ALL_AGENTS
-        .into_iter()
-        .filter(|agent| home.is_present(*agent) || state::entry(record, *agent).is_some())
-        .collect()
-}
-
-/// [`wire_one`] for an agent this build still delivers by file, and a
-/// [`SkipReason::NoFileNeeded`] for any other, whatever the key allows.
-///
-/// The automatic paths (the startup ensure, a host raise, the consent
-/// dialog's apply) must never put back what the retire takes out: a
-/// finished retire does not run again at its version, so an entry
-/// written after it doubles that agent's events for good. Only the
-/// explicit [`install`] still writes them.
-fn wire_file_agent(
-    home: &Home,
-    agent: Agent,
-    by: &str,
-    guard: Guard,
-    record: &mut Record,
-    outcome: &mut Outcome,
-) {
-    if home.wires_by_file(agent) {
-        wire_one(home, agent, by, guard, record, outcome);
-    } else {
-        outcome.skipped.push(AgentSkip {
-            agent,
-            reason: SkipReason::NoFileNeeded,
-        });
-    }
 }
 
 fn wire_one(
@@ -1135,22 +594,6 @@ fn collect_warnings(agent: Agent, plan: &InstallPlan, outcome: &mut Outcome) {
     }
 }
 
-/// Answer this home's `agent-hooks` key on disk, the way the consent
-/// dialog or `roostctl agent set --local` would.
-///
-/// Shared with [`crate::acceptance`]: [`ensure`] resolves the key itself,
-/// inside the lock, so a case that wants a startup ensure to wire
-/// something has to say so where it is written rather than hand over a
-/// mode.
-#[cfg(test)]
-pub(crate) fn answer(home: &Home, mode: &Mode) {
-    let value = mode
-        .to_config()
-        .to_config_value()
-        .expect("a Mode always has a config value");
-    roost_ui_model::config::set_key(home.config_path(), "agent-hooks", &value).unwrap();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1164,321 +607,100 @@ mod tests {
 
     fn a_home(root: &std::path::Path) -> Home {
         std::fs::create_dir_all(root.join(".claude")).unwrap();
-        Home::rooted(root).every_agent_by_file()
+        Home::rooted(root)
     }
 
     fn all() -> Mode {
         Mode::Allow(ALL_AGENTS.to_vec())
     }
 
-    /// A raise wires, records, and reports exactly as a local `ensure`
-    /// does — and says in the key what it was allowed to do.
+    fn config_text(home: &Home) -> String {
+        std::fs::read_to_string(home.config_path()).unwrap_or_default()
+    }
+
+    /// `set_hooks` writes the switches and the `off` shadow and nothing
+    /// else: no agent file is created, and the record is never read.
     #[test]
-    fn a_raise_wires_exactly_as_ensure_does() {
+    fn set_hooks_writes_the_switches_and_an_off_shadow_only() {
         let dir = tempfile::tempdir().unwrap();
         let home = a_home(dir.path());
-
-        let done = raise(&home, &[Agent::Claude], "remote", Guard::PERMITTED).expect("raise");
-        assert_eq!(done.wired, vec![Agent::Claude]);
-        assert_eq!(done.unnoticed, vec![Agent::Claude]);
-        assert_eq!(read_hooks(&home).unwrap(), AgentHooks::allow(["claude"]));
-    }
-
-    /// A directory where the state record belongs. Nothing reads the
-    /// record before the key is written, so a run fails on it only once
-    /// the key has landed (#491).
-    fn break_the_record(home: &Home) -> String {
-        std::fs::create_dir_all(home.record_path()).unwrap();
-        home.record_path().display().to_string()
-    }
-
-    /// The key a failed run names, taken apart: it is the key on disk,
-    /// and the rendered error carries both it and the failure itself.
-    fn assert_names_the_key_on_disk(home: &Home, failed: &InstallError, record: &str) {
-        let InstallError::AfterKey { name, key, source } = failed else {
-            panic!("a failure after the key write was not wrapped: {failed:?}");
-        };
-        assert!(source.to_string().contains(record), "{source}");
-        let text = std::fs::read_to_string(home.config_path()).unwrap();
-        let on_disk = text.lines().find_map(|line| {
-            let (k, v) = line.split_once('=')?;
-            (k.trim() == *name).then(|| v.trim().to_string())
-        });
-        assert_eq!(
-            on_disk.as_deref(),
-            Some(key.as_str()),
-            "the key named is not the key on disk"
-        );
-        let rendered = failed.to_string();
-        assert!(rendered.contains(&source.to_string()), "{rendered}");
-        assert!(rendered.contains(&format!("`{key}`")), "{rendered}");
-    }
-
-    /// #491: `set_hooks` failing after its key write says which key it
-    /// left on disk — and says so again when the key already held that
-    /// value and nothing was rewritten.
-    #[test]
-    fn a_set_that_fails_after_the_key_names_the_key_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = a_home(dir.path());
-        let record = break_the_record(&home);
         let mode = Mode::Allow(vec![Agent::Codex, Agent::Claude]);
 
-        for attempt in ["the write", "the unchanged key"] {
-            let failed = set_hooks(&home, &mode, "local", Guard::PERMITTED)
-                .expect_err("the record is unreadable");
-            assert!(
-                failed
-                    .to_string()
-                    .contains("the agent-integration key `claude, codex, -grok, -opencode`"),
-                "{attempt}: {failed}"
-            );
-            assert_names_the_key_on_disk(&home, &failed, &record);
-        }
-    }
-
-    /// The same for `raise`, whose key is the union — so the name it
-    /// reports keeps what this build cannot wire, exactly as the file
-    /// does.
-    #[test]
-    fn a_raise_that_fails_after_the_key_names_the_key_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = a_home(dir.path());
-        roost_ui_model::config::set_key(home.config_path(), "agent-hooks", "grok, gemini").unwrap();
-        let record = break_the_record(&home);
-
-        let failed = raise(&home, &[Agent::Claude], "remote", Guard::PERMITTED)
-            .expect_err("the record is unreadable");
+        assert!(set_hooks(&home, &mode, Guard::PERMITTED).expect("set"));
+        let text = config_text(&home);
         assert!(
-            failed.to_string().contains("`claude, grok, gemini`"),
-            "{failed}"
+            text.contains("agent-integration = claude, codex, -grok, -opencode"),
+            "{text}"
         );
-        assert_names_the_key_on_disk(&home, &failed, &record);
+        assert!(text.contains("agent-hooks = off"), "{text}");
+        assert!(!dir.path().join(".claude/settings.json").exists());
+        assert!(!home.record_path().exists());
+
+        assert!(
+            !set_hooks(&home, &mode, Guard::PERMITTED).expect("set again"),
+            "an unchanged answer rewrote config.conf"
+        );
     }
 
-    /// A run refused before it reached the key is not wrapped: there is
-    /// no new key on disk to name.
+    /// A Cursor name in the mode is dropped: there is no switch for it.
     #[test]
-    fn a_run_refused_before_the_key_write_is_not_wrapped() {
+    fn set_hooks_has_no_switch_for_a_retired_agent() {
         let dir = tempfile::tempdir().unwrap();
         let home = a_home(dir.path());
-        break_the_record(&home);
+        set_hooks(
+            &home,
+            &Mode::Allow(vec![Agent::Claude, Agent::Cursor]),
+            Guard::PERMITTED,
+        )
+        .expect("set");
+        let text = config_text(&home);
+        assert!(
+            text.contains("agent-integration = claude, -codex, -grok, -opencode"),
+            "{text}"
+        );
+        assert!(!dir.path().join(".cursor").exists());
+    }
+
+    /// A refused run and an unreadable config both fail before anything
+    /// is written.
+    #[test]
+    fn a_set_refused_or_unreadable_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = a_home(dir.path());
         let fenced = Guard {
             test_mode: true,
             forced: false,
         };
         assert!(matches!(
-            set_hooks(&home, &all(), "local", fenced),
+            set_hooks(&home, &all(), fenced),
             Err(InstallError::TestModeRefused)
         ));
-        assert!(matches!(
-            raise(&home, &[Agent::Claude], "remote", fenced),
-            Err(InstallError::TestModeRefused)
-        ));
+        assert!(!home.config_path().exists());
 
-        // A config Roost cannot read fails the key write's own read.
         std::fs::create_dir_all(home.config_path()).unwrap();
-        for failed in [
-            set_hooks(&home, &all(), "local", Guard::PERMITTED),
-            raise(&home, &[Agent::Claude], "remote", Guard::PERMITTED),
-        ] {
-            assert!(matches!(failed, Err(InstallError::Io { .. })), "{failed:?}");
-        }
+        let failed = set_hooks(&home, &all(), Guard::PERMITTED);
+        assert!(matches!(failed, Err(InstallError::Io { .. })), "{failed:?}");
     }
 
-    /// The `noticed` flip happens in the run's own record write, so the
-    /// agent is announced to exactly one caller.
-    ///
-    /// Flipping it afterwards — a second `mark_noticed` under a
-    /// re-acquired lock — leaves a window in which two clients connecting
-    /// at once both read the agent as unannounced and both get told that
-    /// Roost changed the user's files. The local UI keeps the
-    /// show-then-mark order on purpose (a crash there should lose the
-    /// toast, not repeat it); a host has no toast to lose.
+    /// The explicit verbs leave the switches alone: an install is not a
+    /// consent, and an uninstall is not a switch-off.
     #[test]
-    fn a_raise_spends_the_notice_in_the_same_write() {
+    fn install_and_uninstall_touch_no_config_key() {
         let dir = tempfile::tempdir().unwrap();
         let home = a_home(dir.path());
+        roost_ui_model::config::set_key(home.config_path(), "agent-integration", "-codex").unwrap();
+        let before = config_text(&home);
 
-        let first = raise(&home, &ALL_AGENTS, "remote", Guard::PERMITTED).expect("raise");
-        assert_eq!(first.unnoticed, vec![Agent::Claude]);
-        // Read straight off the record: no `mark_noticed` ran in between,
-        // which is exactly the point.
-        let recorded = std::fs::read_to_string(dir.path().join(".config/roost/agent-hooks.json"))
-            .expect("state record");
-        assert!(recorded.contains("\"noticed\": true"), "{recorded}");
-
-        let second = raise(&home, &ALL_AGENTS, "remote", Guard::PERMITTED).expect("raise again");
-        assert!(second.unnoticed.is_empty(), "{second:?}");
-    }
-
-    /// …and a local `ensure` still leaves the flag for its caller to
-    /// spend, because the toast has to be on screen before it is.
-    #[test]
-    fn a_local_ensure_leaves_the_notice_for_the_caller() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = a_home(dir.path());
-
-        answer(&home, &all());
-        let first = ensure(&home, "local", Guard::PERMITTED).expect("ensure");
-        assert_eq!(first.unnoticed, vec![Agent::Claude]);
-        let second = ensure(&home, "local", Guard::PERMITTED).expect("ensure again");
-        assert_eq!(
-            second.unnoticed,
-            vec![Agent::Claude],
-            "nothing but mark_noticed may spend a local toast"
-        );
-    }
-
-    /// `ensure` is the startup path, and startup never unwires (plan 046
-    /// C7): an agent that has dropped off the allow-list keeps its
-    /// entries until something explicit takes them out.
-    #[test]
-    fn a_startup_ensure_leaves_an_agent_the_key_no_longer_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = a_home(dir.path());
         install(&home, &[Agent::Claude], "local", Guard::PERMITTED).expect("install");
-
-        answer(&home, &Mode::Allow(vec![Agent::Codex]));
-        let narrowed = ensure(&home, "local", Guard::PERMITTED).expect("ensure");
-        assert!(narrowed.removed.is_empty(), "{narrowed:?}");
+        assert_eq!(config_text(&home), before);
         assert!(
             std::fs::read_to_string(dir.path().join(".claude/settings.json"))
                 .unwrap()
                 .contains("ROOST_AGENT_HOOK")
         );
 
-        // `off` is the same promise, stated harder: nothing at all.
-        answer(&home, &Mode::Off);
-        let off = ensure(&home, "local", Guard::PERMITTED).expect("ensure off");
-        assert!(off.removed.is_empty(), "{off:?}");
-        assert!(!off.wrote, "{off:?}");
-        assert_eq!(off.skipped.len(), ALL_AGENTS.len());
-        assert!(off
-            .skipped
-            .iter()
-            .all(|skip| matches!(skip.reason, SkipReason::ModeOff)));
-    }
-
-    /// #487 finding 2: a startup ensure wires the key **as it is when it
-    /// runs**, not as the launch read it.
-    ///
-    /// The window is real — config is read at launch, the ensure runs
-    /// once a window is open — and `roostctl agent uninstall claude`
-    /// lands inside it. Resolving under the lock is what makes the
-    /// uninstall stick; a mode carried from the launch would put back
-    /// what the user had just taken out, with nothing on screen to say
-    /// so.
-    #[test]
-    fn a_startup_ensure_wires_the_key_as_it_stands_when_it_runs() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = a_home(dir.path());
-        let settings = dir.path().join(".claude/settings.json");
-        install(&home, &[Agent::Claude], "local", Guard::PERMITTED).expect("install");
-        assert!(std::fs::read_to_string(&settings)
-            .unwrap()
-            .contains("ROOST_AGENT_HOOK"));
-
-        // The launch read `claude`; the user then takes it back out.
         uninstall(&home, &[Agent::Claude], Guard::PERMITTED).expect("uninstall");
-
-        let outcome = ensure(&home, "local", Guard::PERMITTED).expect("ensure");
-        assert!(outcome.wired.is_empty(), "{outcome:?}");
-        // Absent counts: an uninstall removes a file Roost created.
-        assert!(
-            !std::fs::read_to_string(&settings)
-                .unwrap_or_default()
-                .contains("ROOST_AGENT_HOOK"),
-            "the startup ensure re-wired what an uninstall had just removed"
-        );
-    }
-
-    /// The union is what makes a raise additive. `off` and `ask` are the
-    /// contentious half of plan 064 §3.3: both become the client's list.
-    #[test]
-    fn a_union_never_removes_and_answers_for_off_and_ask() {
-        let allowed = AgentHooks::allow(["grok"]);
-        assert_eq!(
-            union(&allowed, &[Agent::Claude]),
-            AgentHooks::allow(["claude", "grok"]),
-            "a raise removed what it was not asked about"
-        );
-        for unanswered in [AgentHooks::Off, AgentHooks::Ask] {
-            assert_eq!(
-                union(&unanswered, &[Agent::Codex]),
-                AgentHooks::allow(["codex"])
-            );
-        }
-    }
-
-    /// A raise computed off a key naming an agent this build predates
-    /// keeps that name. Without this the older of two Roosts silently
-    /// erases the newer one's answer every time a client connects.
-    #[test]
-    fn a_union_carries_a_name_this_build_cannot_wire() {
-        let newer = AgentHooks::Allow {
-            agents: vec!["claude".into()],
-            unknown: vec!["gemini".into()],
-        };
-        assert_eq!(
-            union(&newer, &[Agent::Codex]).to_config_value().unwrap(),
-            "claude, codex, gemini"
-        );
-    }
-
-    /// The mirror: an uninstall narrows an allow-list, leaves an
-    /// unanswered key unanswered, and treats "all of them" as an answer.
-    #[test]
-    fn narrowing_leaves_an_unanswered_key_alone() {
-        let allowed = AgentHooks::allow(["claude", "codex"]);
-        assert_eq!(
-            narrowed(&allowed, &[Agent::Codex]),
-            Some(AgentHooks::allow(["claude"]))
-        );
-        assert_eq!(
-            narrowed(&allowed, &[Agent::Claude, Agent::Codex]),
-            Some(AgentHooks::Off)
-        );
-        assert_eq!(narrowed(&AgentHooks::Ask, &[Agent::Codex]), None);
-        assert_eq!(narrowed(&AgentHooks::Off, &[Agent::Codex]), None);
-        assert_eq!(
-            narrowed(&AgentHooks::Ask, &ALL_AGENTS),
-            Some(AgentHooks::Off)
-        );
-    }
-
-    /// #486's data loss, one layer down: taking the last name this build
-    /// *can* wire out of `claude, gemini` must not take `gemini` with it.
-    /// Naming every agent is the one uninstall that does.
-    #[test]
-    fn a_partial_uninstall_keeps_a_name_this_build_cannot_wire() {
-        let newer = AgentHooks::Allow {
-            agents: vec!["claude".into()],
-            unknown: vec!["gemini".into()],
-        };
-        assert_eq!(
-            narrowed(&newer, &[Agent::Claude])
-                .and_then(|hooks| hooks.to_config_value())
-                .as_deref(),
-            Some("gemini"),
-            "the uninstall erased a name it was not asked about"
-        );
-        assert_eq!(narrowed(&newer, &ALL_AGENTS), Some(AgentHooks::Off));
-    }
-
-    /// The same, through the verb the user types, ending on disk.
-    #[test]
-    fn an_uninstall_leaves_a_name_this_build_cannot_wire_in_the_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = a_home(dir.path());
-        roost_ui_model::config::set_key(home.config_path(), "agent-hooks", "claude, gemini")
-            .unwrap();
-        install(&home, &[Agent::Claude], "local", Guard::PERMITTED).expect("install");
-
-        uninstall(&home, &[Agent::Claude], Guard::PERMITTED).expect("uninstall");
-
-        let text = std::fs::read_to_string(home.config_path()).expect("config");
-        assert!(text.contains("agent-hooks = gemini"), "{text}");
+        assert_eq!(config_text(&home), before);
     }
 
     fn claude_row(home: &Home, mode: &Mode) -> Status {
@@ -1562,11 +784,31 @@ mod tests {
         assert!(!row.up_to_date, "but it is not current");
     }
 
+    /// One row per adapter, retired ones last, and a retired agent is
+    /// never `on` — not even when an older answer still names it.
+    #[test]
+    fn status_lists_every_adapter_with_cursor_last_and_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = a_home(dir.path());
+        std::fs::create_dir_all(dir.path().join(".cursor")).unwrap();
+        roost_ui_model::config::set_key(home.config_path(), "agent-integration", "cursor").unwrap();
+
+        let rows = status(&home, &all()).expect("status");
+        let agents: Vec<Agent> = rows.iter().map(|row| row.agent).collect();
+        assert_eq!(agents, every_agent().collect::<Vec<_>>());
+        assert_eq!(rows.len(), 5);
+        let cursor = rows.last().unwrap();
+        assert_eq!(cursor.agent, Agent::Cursor);
+        assert!(cursor.present);
+        assert!(!cursor.on);
+        assert!(rows[..4].iter().all(|row| row.on));
+    }
+
     #[test]
     fn every_agent_resolves_by_the_name_status_prints() {
-        let names: Vec<&str> = ALL_AGENTS.iter().map(|a| a.source()).collect();
+        let names: Vec<&str> = every_agent().map(|a| a.source()).collect();
         let (known, unknown) = resolve_names(names);
-        assert_eq!(known, ALL_AGENTS.to_vec());
+        assert_eq!(known, every_agent().collect::<Vec<_>>());
         assert!(unknown.is_empty());
         for agent in ALL_AGENTS {
             assert!(agent_names().contains(agent.source()), "{}", agent.source());

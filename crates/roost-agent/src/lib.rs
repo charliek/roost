@@ -57,21 +57,27 @@ pub enum Agent {
     Opencode,
 }
 
-/// Every agent Roost can wire, in the order `roostctl agent status`,
-/// `ensure` and the consent dialog report them, and the order the
-/// `agent-hooks` key is serialised in.
+/// Every agent Roost connects, in the order `roostctl agent status` and
+/// the Agent Integration card report them, and the order the agent keys
+/// are serialised in.
 ///
 /// One table, here, because this is the smallest crate both the config
 /// parser and the install engine already link — a second copy kept in
 /// step by a parity test is how a name ends up supported by one half of
 /// Roost and invisible to the other.
-pub const ALL_AGENTS: [Agent; 5] = [
-    Agent::Claude,
-    Agent::Codex,
-    Agent::Grok,
-    Agent::Cursor,
-    Agent::Opencode,
-];
+pub const ALL_AGENTS: [Agent; 4] = [Agent::Claude, Agent::Codex, Agent::Grok, Agent::Opencode];
+
+/// Agents Roost once connected by writing their config and no longer
+/// connects at all (DL-38). Each keeps its adapter only to serve the
+/// entries an older release wrote, until the retire removes them.
+pub const RETIRED_AGENTS: [Agent; 1] = [Agent::Cursor];
+
+/// Every agent with an adapter: [`ALL_AGENTS`], then [`RETIRED_AGENTS`].
+/// What the retire walks, and the order a legacy key that still names a
+/// retired agent keeps.
+pub fn every_agent() -> impl Iterator<Item = Agent> {
+    ALL_AGENTS.into_iter().chain(RETIRED_AGENTS)
+}
 
 impl Agent {
     /// Resolve the name `roostctl agent-hook <agent>` was given. Case

@@ -176,10 +176,11 @@ UI edit rather than infer it from log lines.
 
 ## Permanent hook setup (Claude Code)
 
-The Roost UI wires the actual Claude Code CLI itself once you've said
-yes — the first launch with no answer on file raises a consent dialog,
-and only after you pick Claude Code (or set `agent-hooks = claude` by
-hand) does anything get written. To wire it without the dialog:
+Inside a Roost tab Claude Code needs nothing written: Roost hands it
+the `roost` plugin through the tab environment. To test the file path
+anyway (an entry reports only from inside a Roost tab, which exports
+the variables it needs, and there, with Claude Code switched on, it
+doubles the plugin's events):
 
 ```bash
 roostctl agent install claude

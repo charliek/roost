@@ -49,7 +49,7 @@ roostctl rpc --help
 
 Do not bake syntax from memory or from the examples below; read `--help` before a verb's first use. Never probe a verb by running it with only its required flags: `open --project X` and `project ensure --name X` fill in the rest (`--cwd` is `$PWD`) and create the project if none has that name, and `open` also opens a tab.
 
-Every verb accepts `--json`, before or after the verb, and then prints its result as JSON on stdout. A failure goes to stderr as `{"error":{"code","message"}}` under `--json`, and as `roostctl: <code>: <message>` without it. `open`, `project ensure`, `events`, and `rpc` always print JSON. The hook-writing verbs `agent ensure`, `agent set`, `agent install`, and `agent uninstall` differ: when part of their work fails they exit 1 with their report on stdout and no error envelope.
+Every verb accepts `--json`, before or after the verb, and then prints its result as JSON on stdout. A failure goes to stderr as `{"error":{"code","message"}}` under `--json`, and as `roostctl: <code>: <message>` without it. `open`, `project ensure`, `events`, and `rpc` always print JSON. The hook-file verbs `agent ensure`, `agent install`, and `agent uninstall` differ: when part of their work fails they exit 1 with their report on stdout and no error envelope.
 
 The full reference is <https://charliek.github.io/roost/reference/cli/>.
 The automation guide is <https://charliek.github.io/roost/guides/automation/>.

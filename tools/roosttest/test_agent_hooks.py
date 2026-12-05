@@ -30,11 +30,11 @@ can move the lifecycle, and every read is a condition wait rather than a
 sleep.
 
 The second half of the file is the other direction entirely: `roostctl
-agent ensure`/`set`/`install`/`uninstall` and a UI's own startup wiring,
-driven against a **jailed `$HOME`** (plan 046 §3.9, extended by plan 064
-§5 C5 for the list-shaped `agent-hooks` key and the `set` verb). Those
-lanes write agent config files, so read the fence comment above them
-before adding to them — nothing in this suite may reach a real dotfile.
+agent ensure`/`set`/`install`/`uninstall`, a UI's own startup retire, and
+`agent.set_hooks`, driven against a **jailed `$HOME`** (plan 046 §3.9,
+DL-38). Those lanes can write agent config files, so read the fence
+comment above them before adding to them — nothing in this suite may
+reach a real dotfile.
 """
 
 from __future__ import annotations
@@ -51,6 +51,7 @@ from pathlib import Path
 import pytest
 import ui
 from agent_jail import (
+    CONNECTED_AGENTS,
     INSTALLABLE_AGENTS,
     Jail,
     jailed_socket,
@@ -741,19 +742,19 @@ def test_a_spawned_tab_carries_the_hook_entrypoint(roost, project):
 
 
 # ---------------------------------------------------------------------------
-# `roostctl agent ensure` against a jailed $HOME — plan 046 C7.
+# `roostctl agent …` against a jailed $HOME — plan 046 C7, DL-38.
 #
 # THE JAIL IS THE POINT OF THIS SECTION. Everything above drives hooks at
-# a running UI and writes nothing; everything below writes into agent
-# config files, and a bug in any of it would otherwise land in the
-# developer's own `~/.claude/settings.json`. Three fences, all required:
+# a running UI and writes nothing; everything below can write agent
+# config files — `agent install`, and the retire that takes an older
+# Roost's entries back out — and a bug in any of it would otherwise land
+# in the developer's own `~/.claude/settings.json`. Three fences, all
+# required:
 #
-#   1. The harness's `fixtures/launcher.conf` says `agent-hooks = off`,
-#      so no UI the suite launches wires anything (plan 046 §3.9).
+#   1. The harness's `fixtures/launcher.conf` says `agent-hooks = off`.
 #   2. `roost-agent-install` refuses to run under `ROOST_TEST_MODE=1`
-#      unless `ROOST_AGENT_HOOKS_FORCE=1` is also set. Two files in the
-#      tree set that override — this one and `test_host_client.py`'s
-#      remote-wiring case — and
+#      unless `ROOST_AGENT_HOOKS_FORCE=1` is also set. Only the jailed
+#      launches here and in `test_host_client.py` set that override, and
 #      `test_the_test_mode_fence_refuses_without_the_override` is what
 #      proves the fence is still there for everyone else.
 #   3. Every process started below runs with `HOME`, `XDG_CONFIG_HOME`
@@ -826,18 +827,26 @@ def ensure_json(jail: Jail) -> dict:
     return json.loads(done.stdout)
 
 
+def status_rows(jail: Jail) -> dict:
+    done = run_agent(jail, "status", "--json")
+    assert done.returncode == 0, done.stdout + done.stderr
+    return {row["agent"]: row for row in json.loads(done.stdout)}
+
+
 def install_all_json(jail: Jail) -> dict:
-    """Every agent wired by file, as a release before the retire left a
-    machine: `agent install` is the verb that still writes them all."""
+    """Every connected agent wired by file, as a release before the
+    retire left a machine: `agent install` is the verb that still writes
+    them."""
     done = run_agent(jail, "install", "--all", "--json")
     assert done.returncode == 0, f"agent install failed: {done.stdout}{done.stderr}"
     return json.loads(done.stdout)
 
 
-def test_agent_ensure_wires_a_jailed_home(tmp_path):
-    """The install engine driven end to end through the real binary: five
-    present agents wired, the state record written, a second run planning
-    nothing, and `uninstall --all` taking it back out.
+def test_agent_install_wires_a_jailed_home(tmp_path):
+    """The install engine driven end to end through the real binary: the
+    four connected agents wired, the state record written, a second run
+    planning nothing, Cursor wired only by name, and `uninstall --all`
+    taking every one of them back out.
 
     The per-agent file *shapes* are the install crate's own inline tests
     (plan 046 §3.9). What this adds is that `roostctl agent` — argument
@@ -847,15 +856,13 @@ def test_agent_ensure_wires_a_jailed_home(tmp_path):
     assert not jail.record.exists()
 
     first = install_all_json(jail)
-    assert sorted(first["wired"]) == sorted(INSTALLABLE_AGENTS), first
+    assert sorted(first["wired"]) == sorted(CONNECTED_AGENTS), first
     assert first["errors"] == [], first
 
     record = jail.read_record()
-    assert sorted(record) == sorted(INSTALLABLE_AGENTS), record
-    for agent in INSTALLABLE_AGENTS:
+    assert sorted(record) == sorted(CONNECTED_AGENTS), record
+    for agent in CONNECTED_AGENTS:
         entry = record[agent]
-        # False until a UI has shown the toast. Nothing here shows one.
-        assert entry["noticed"] is False, entry
         assert entry["by"] == "local", entry
         assert entry["files"], entry
         for path in jail.owned_files(agent):
@@ -875,24 +882,28 @@ def test_agent_ensure_wires_a_jailed_home(tmp_path):
     stamp = jail.record.stat().st_mtime_ns
     second = install_all_json(jail)
     assert second["wired"] == [], second
-    assert sorted(second["current"]) == sorted(INSTALLABLE_AGENTS), second
+    assert sorted(second["current"]) == sorted(CONNECTED_AGENTS), second
     assert jail.record.stat().st_mtime_ns == stamp
 
-    rows = {row["agent"]: row for row in json.loads(run_agent(jail, "status", "--json").stdout)}
+    # An explicit install writes no switch: the keys are not its business.
+    assert jail.read_key() is None and jail.read_integration() is None, jail.config.read_text()
+
+    # Cursor is retired, so `--all` leaves it out; by name it is still
+    # wired, for the legacy Cursor CLI that only a hooks file reaches.
+    cursor = run_agent(jail, "install", "cursor", "--json")
+    assert cursor.returncode == 0, cursor.stdout + cursor.stderr
+    assert json.loads(cursor.stdout)["wired"] == ["cursor"], cursor.stdout
+    assert "ROOST_AGENT_HOOK" in (jail.agent_dirs["cursor"] / "hooks.json").read_text()
+
+    rows = status_rows(jail)
     for agent in INSTALLABLE_AGENTS:
         assert rows[agent]["present"] is True, rows[agent]
-        assert rows[agent]["wired"] is not None, rows[agent]
-        assert rows[agent]["up_to_date"] is True, rows[agent]
-        assert rows[agent]["noticed"] is False, rows[agent]
-        # `allowed` is the resolved `agent-hooks` key's own claim, kept
-        # apart from `wired`/`up_to_date` (the disk's claim) — every
-        # agent here is both, since the jail's default key names all
-        # five (plan 064 §5 C5).
-        assert rows[agent]["allowed"] is True, rows[agent]
+        assert rows[agent]["entries_on_disk"] is True, rows[agent]
+    assert rows["cursor"]["delivery"] == "retired", rows["cursor"]
+    assert rows["cursor"]["on"] is False, rows["cursor"]
     # codex is the one adapter split across two files (`hooks.json` +
     # `config.toml`'s `[features] hooks`); `files` is what an uninstall
-    # touches and what the consent sheet names, so both paths have to be
-    # in it.
+    # touches, so both paths have to be in it.
     assert len(rows["codex"]["files"]) == 2, rows["codex"]
 
     # Read the file list off the record before it is dropped: it is the
@@ -907,126 +918,51 @@ def test_agent_ensure_wires_a_jailed_home(tmp_path):
                 assert "ROOST_AGENT_HOOK" not in path.read_text(), (
                     f"{agent}: uninstall left Roost's entry in {path}"
                 )
+    assert jail.read_key() is None and jail.read_integration() is None, jail.config.read_text()
 
 
-def test_agent_hooks_off_wires_nothing_and_leaves_the_record_absent(tmp_path):
-    """`agent-hooks = off`, read from a real `config.conf` by the real
-    binary: with nothing already wired, `off` writes **nothing at all**
-    — not even an empty state record, which is what makes the key safe
-    to leave in the harness's own config."""
-    jail = Jail(tmp_path, agent_hooks="off")
-
-    quiet = ensure_json(jail)
-    assert quiet["wired"] == [] and quiet["removed"] == [], quiet
-    assert not jail.record.exists(), "`off` with nothing to remove still wrote the record"
-    assert not (jail.agent_dirs["claude"] / "settings.json").exists()
-
-
-def test_agent_set_local_wires_and_unwires_exactly_the_named_agents(tmp_path):
-    """`roostctl agent set <list|off> --local` (plan 064 §5 C5): a comma
-    list writes the key and wires exactly what it names by file —
-    nothing else on this machine — and `off` unwires it again.
-
-    Cursor is the one agent still delivered by file; Claude, named
-    beside it, is connected through the tab environment, so
-    `agent-integration` carries it, `agent-hooks` (the shadow older
-    builds read) names only Cursor, and no file is written for Claude."""
-    jail = Jail(tmp_path, agent_hooks=None)
+def test_agent_set_local_writes_the_switches_and_no_file(tmp_path):
+    """`roostctl agent set <list|off> --local`: the list goes into
+    `agent-integration`, `agent-hooks` (the shadow an older build wires
+    from) becomes `off`, and no agent file is written for anybody."""
+    jail = Jail(tmp_path)
     assert jail.read_key() is None
 
-    wired = run_agent(jail, "set", "claude,cursor", "--local", "--json")
+    wired = run_agent(jail, "set", "claude,codex", "--local", "--json")
     assert wired.returncode == 0, wired.stdout + wired.stderr
     outcome = json.loads(wired.stdout)
-    assert outcome["wired"] == ["cursor"], outcome
-    assert jail.read_key() == "cursor"
-    assert jail.read_integration() == "claude, -codex, -grok, cursor, -opencode"
-    assert "ROOST_AGENT_HOOK" in (jail.agent_dirs["cursor"] / "hooks.json").read_text()
-    assert not (jail.agent_dirs["claude"] / "settings.json").exists()
-    # grok is present in the jail (`INSTALLABLE_AGENTS` default) but was
-    # never named, so `set` must have left it alone.
-    assert not any(jail.agent_dirs["grok"].iterdir()), "set wired an agent it was not given"
+    assert outcome["wired"] == [] and outcome["removed"] == [], outcome
+    assert jail.read_key() == "off"
+    assert jail.read_integration() == "claude, codex, -grok, -opencode"
+    jail.assert_no_agent_file()
 
     off = run_agent(jail, "set", "off", "--local", "--json")
     assert off.returncode == 0, off.stdout + off.stderr
-    outcome = json.loads(off.stdout)
-    assert outcome["removed"] == ["cursor"], outcome
     assert jail.read_key() == "off"
     assert jail.read_integration() == "off"
-    assert jail.read_record() == {}, "off left the record naming an agent it unwired"
-    path = jail.agent_dirs["cursor"] / "hooks.json"
-    assert not path.exists() or "ROOST_AGENT_HOOK" not in path.read_text()
+    jail.assert_no_agent_file()
 
 
-def test_agent_set_refuses_an_empty_or_unknown_list_and_writes_nothing(tmp_path):
-    """An empty spec and an unrecognised name are the two shapes `set`
-    must refuse before it writes anything — a partial answer to a
-    consent question is not an answer (plan 064 §5 C5)."""
-    jail = Jail(tmp_path, agent_hooks=None)
+def test_agent_set_refuses_an_empty_unknown_or_retired_list_and_writes_nothing(tmp_path):
+    """An empty spec, an unrecognised name and a retired agent are the
+    shapes `set` must refuse before it writes anything: a user who has
+    just typed `cursor` is told it is no longer connected rather than
+    having the rest of the list applied without it."""
+    jail = Jail(tmp_path)
 
-    for spec in ("", "banana"):
+    for spec in ("", "banana", "claude,cursor"):
         refused = run_agent(jail, "set", spec, "--local")
         assert refused.returncode == 2, f"set {spec!r} --local: {refused.stdout}{refused.stderr}"
         assert not refused.stdout.strip(), f"set {spec!r} --local wrote to stdout: {refused.stdout}"
+    assert "no longer connected" in refused.stderr, refused.stderr
 
     assert jail.read_key() is None, "a refused `set` changed the key"
-    assert not jail.record.exists(), "a refused `set` wrote the state record"
-
-
-def test_agent_install_and_uninstall_move_the_key(tmp_path):
-    """`agent install <name>` unions the key rather than ignoring it, and
-    `agent uninstall <name>` narrows it back — `uninstall --all` is the
-    one shape that spells the result `off` rather than leaving the key
-    unanswered (plan 064 §5 C5's `install`/`uninstall` cases)."""
-    jail = Jail(tmp_path, agent_hooks=None)
-
-    installed = run_agent(jail, "install", "codex")
-    assert installed.returncode == 0, installed.stdout + installed.stderr
-    assert jail.read_key() == "codex", "explicit `agent install` did not add codex to the key"
-    assert (jail.agent_dirs["codex"] / "hooks.json").exists()
-
-    uninstalled = run_agent(jail, "uninstall", "codex")
-    assert uninstalled.returncode == 0, uninstalled.stdout + uninstalled.stderr
-    assert jail.read_key() == "off", "narrowing the key to nothing must spell it `off`"
-    assert jail.read_record() == {}
-    hooks = jail.agent_dirs["codex"] / "hooks.json"
-    assert not hooks.exists() or "ROOST_AGENT_HOOK" not in hooks.read_text()
-
-    run_agent(jail, "install", "claude")
-    run_agent(jail, "install", "codex")
-    assert jail.read_key() == "claude, codex"
-    all_out = run_agent(jail, "uninstall", "--all")
-    assert all_out.returncode == 0, all_out.stdout + all_out.stderr
-    assert jail.read_key() == "off"
-    assert jail.read_record() == {}
-
-
-def test_agent_uninstall_cursor_switches_it_off_for_the_next_start(tmp_path):
-    """Cursor's switch lives in `agent-integration`, which the next
-    start's retire narrows `agent-hooks` to. An uninstall that took the
-    file out but left the switch on was undone by the next `ensure`."""
-    jail = Jail(tmp_path, agent_hooks=None)
-
-    installed = run_agent(jail, "install", "cursor")
-    assert installed.returncode == 0, installed.stdout + installed.stderr
-    assert jail.read_integration() == "cursor", jail.read_integration()
-    hooks = jail.agent_dirs["cursor"] / "hooks.json"
-    assert "ROOST_AGENT_HOOK" in hooks.read_text()
-
-    removed = run_agent(jail, "uninstall", "cursor")
-    assert removed.returncode == 0, removed.stdout + removed.stderr
-    assert jail.read_integration() == "-cursor", jail.read_integration()
-
-    restarted = run_agent(jail, "ensure", "--startup", "--json")
-    assert restarted.returncode == 0, restarted.stdout + restarted.stderr
-    assert not hooks.exists() or "ROOST_AGENT_HOOK" not in hooks.read_text(), (
-        "the next start wired Cursor again"
-    )
-    status = {row["agent"]: row for row in json.loads(run_agent(jail, "status", "--json").stdout)}
-    assert status["cursor"]["on"] is False, status["cursor"]
+    assert jail.read_integration() is None, "a refused `set` changed the switches"
+    jail.assert_no_agent_file()
 
 
 def test_a_config_warning_never_lands_on_the_json_channel(tmp_path):
-    """`--json` is decoded by the Mac app; a diagnostic must not precede it.
+    """`--json` is decoded by scripts; a diagnostic must not precede it.
 
     The retired `agent-hooks = auto` spelling is exactly the value that
     warns now (plan 064 §3.1), and it is what every machine that ran the
@@ -1044,66 +980,82 @@ def test_a_config_warning_never_lands_on_the_json_channel(tmp_path):
     assert jail.read_key() == "auto", "a warned-about value was rewritten"
 
 
-def test_agent_ensure_under_an_unanswered_key_is_a_quiet_no_op(tmp_path):
-    """No `agent-hooks` key at all — nobody has answered the consent
-    dialog — is a no-op: `ensure` writes nothing, exits 0, and its
-    `--json` output is valid JSON (plan 064 C1 fixed a build where prose
-    leaked onto stdout and broke the decode; this pins it)."""
-    jail = Jail(tmp_path, agent_hooks=None)
-    assert jail.read_key() is None
+def test_agent_ensure_on_a_fresh_machine_is_a_quiet_no_op(tmp_path):
+    """`agent ensure` is the retire and nothing else: on a machine an
+    older Roost never wired it writes no agent file and no key, exits 0,
+    and its `--json` keeps the shape older scripts decode — an empty
+    ensure outcome with the retire beside it. `--startup`, an older
+    Roost's spelling, is still accepted."""
+    jail = Jail(tmp_path)
 
-    outcome = ensure_json(jail)  # raises if stdout does not parse as JSON
-    assert outcome == {
-        "wired": [],
-        "refreshed": [],
-        "current": [],
-        "removed": [],
-        "skipped": [],
-        "warnings": [],
-        "errors": [],
-        "retire": {"deferred": False, "retired": [], "leftovers": [], "errors": [], "key_error": None},
-    }, outcome
-    assert not jail.record.exists(), "an unanswered key still wrote the state record"
-    for agent in INSTALLABLE_AGENTS:
-        assert not any(jail.agent_dirs[agent].iterdir()), f"{agent}: wired under an unanswered key"
+    for args in (("ensure", "--json"), ("ensure", "--startup", "--json")):
+        done = run_agent(jail, *args)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert json.loads(done.stdout) == {
+            "wired": [],
+            "refreshed": [],
+            "current": [],
+            "removed": [],
+            "skipped": [],
+            "warnings": [],
+            "errors": [],
+            "retire": {
+                "deferred": False,
+                "retired": [],
+                "leftovers": [],
+                "errors": [],
+                "key_error": None,
+            },
+        }, done.stdout
+    assert jail.read_key() is None and jail.read_integration() is None, jail.config.read_text()
+    jail.assert_no_agent_file()
 
 
-def test_ensure_retires_old_entries_once_and_reports_one_that_comes_back(tmp_path):
+def test_ensure_retires_old_entries_once_and_keeps_one_that_comes_back(tmp_path):
     """The retire through the real binary (integration version 4): an
-    older Roost's Claude and Grok entries are taken out by `ensure`,
-    each changed file backed up first, and the answer carried over to
-    `agent-integration` with `agent-hooks` narrowed to the file agents.
-    An exact entry put back afterwards (a synced dotfile) is reported by
-    `agent status` as `came_back` and is not removed again."""
-    jail = Jail(tmp_path, agent_hooks=None)
-    run_agent(jail, "install", "claude")
-    run_agent(jail, "install", "grok")
+    older Roost's Claude, Grok and Cursor entries are taken out by
+    `ensure`, each changed file backed up first, and the answer carried
+    over to `agent-integration` with `agent-hooks` set `off`. An exact
+    entry put back afterwards — a synced dotfile, or `agent install
+    cursor` for the legacy Cursor CLI — is reported by `agent status` as
+    `came_back` and is not removed again."""
+    jail = Jail(tmp_path, agent_hooks="claude, grok, cursor")
+    for agent in ("claude", "grok", "cursor"):
+        installed = run_agent(jail, "install", agent)
+        assert installed.returncode == 0, installed.stdout + installed.stderr
     settings = jail.agent_dirs["claude"] / "settings.json"
     wired_settings = settings.read_text()
     grok_files = jail.owned_files("grok")
     assert grok_files, "grok wired nothing to retire"
+    cursor_hooks = jail.agent_dirs["cursor"] / "hooks.json"
 
-    retired = run_agent(jail, "ensure", "--startup", "--json")
-    assert retired.returncode == 0, retired.stdout + retired.stderr
-    outcome = json.loads(retired.stdout)
-    assert outcome["retire"]["retired"] == ["claude", "grok"], outcome
-    # Roost created settings.json here, so the retire's uninstall edit
-    # removes the file rather than leaving it emptied.
+    outcome = ensure_json(jail)
+    assert outcome["retire"]["retired"] == ["claude", "grok", "cursor"], outcome
+    # Roost created these files, so the retire's uninstall edit removes
+    # them rather than leaving them emptied.
     assert not settings.exists() or "ROOST_AGENT_HOOK" not in settings.read_text()
     for path in grok_files:
         assert not path.exists(), f"grok's roost.json survived the retire: {path}"
-    assert jail.read_key() == "off", "the shadow key was not narrowed to the file agents"
+    assert not cursor_hooks.exists() or "ROOST_AGENT_HOOK" not in cursor_hooks.read_text()
+    assert jail.read_key() == "off", "the shadow key was not set off"
+    assert jail.read_integration() == "claude, -codex, grok, -opencode"
     backups = jail.home / ".config" / "roost" / "agent-backups" / "v4"
     assert (backups / "index.json").exists()
-    assert any((backups / "claude").iterdir()), "no backup of settings.json"
+    for agent in ("claude", "cursor"):
+        assert any((backups / agent).iterdir()), f"no backup of {agent}'s file"
 
     settings.write_text(wired_settings)
+    put_back = run_agent(jail, "install", "cursor")
+    assert put_back.returncode == 0, put_back.stdout + put_back.stderr
     again = ensure_json(jail)
     assert again["retire"]["retired"] == [], again
     assert settings.read_text() == wired_settings, "the retire chased an entry that came back"
-    rows = {row["agent"]: row for row in json.loads(run_agent(jail, "status", "--json").stdout)}
+    assert "ROOST_AGENT_HOOK" in cursor_hooks.read_text(), "the retire undid an explicit install"
+    rows = status_rows(jail)
     assert rows["claude"]["came_back"] is True, rows["claude"]
     assert rows["claude"]["delivery"] == "env", rows["claude"]
+    assert rows["cursor"]["came_back"] is True, rows["cursor"]
+    assert rows["cursor"]["delivery"] == "retired", rows["cursor"]
 
 
 def test_the_test_mode_fence_refuses_without_the_override(tmp_path):
@@ -1113,15 +1065,18 @@ def test_the_test_mode_fence_refuses_without_the_override(tmp_path):
     of them sets `ROOST_AGENT_HOOKS_FORCE`, so if this ever stops being
     true, a harness UI could reach a real dotfile. Asserted inside the
     jail, so proving it costs nothing."""
-    jail = Jail(tmp_path)
-    refused = run_agent(jail, "ensure", force=False)
-    assert refused.returncode != 0, refused.stdout
+    jail = Jail(tmp_path, agent_hooks="claude")
+    for args in (("ensure",), ("install", "claude"), ("set", "codex", "--local")):
+        refused = run_agent(jail, *args, force=False)
+        assert refused.returncode != 0, (args, refused.stdout)
     assert not jail.record.exists(), "the refusal still wrote the state record"
     assert not (jail.agent_dirs["claude"] / "settings.json").exists()
+    assert jail.read_key() == "claude", "the refusal still carried the key over"
+    assert jail.read_integration() is None, "the refusal still wrote the switches"
 
 
 # ---------------------------------------------------------------------------
-# The UI's own startup ensure — plan 046 C7, §3.7.
+# A UI's own startup — plan 046 C7, DL-38.
 #
 # These launch a SECOND, fully jailed Roost rather than driving the
 # harness's session UI, because the thing under test is what a UI does at
@@ -1133,253 +1088,165 @@ def test_the_test_mode_fence_refuses_without_the_override(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_the_ui_wires_agent_hooks_at_startup_and_notices_once(short_root):
-    """Plan 046 W6/W7 against a real launch: the UI wires every present
-    agent in a jailed home, says so once, and flips `noticed`.
+def test_a_launch_writes_no_agent_file(short_root):
+    """A UI launch connects every agent without touching its config:
+    whatever the legacy key says, nothing is wired, and the retire is
+    started once per process however many window events arrive.
 
-    The toast is read out of the UI's log, not inferred from `noticed`.
-    `noticed` alone would be a circular assertion — the UI writes it
-    itself, right beside the line it is supposed to be evidence for — so
-    the text is asserted directly. `agent hooks toast shown` is logged
-    at the one place the banner takes the message
-    (`App::show_agent_hooks_toast`), which runs at the **end** of the
-    engine-feed drain, after every other `set_status` that batch can
-    reach. So the line is also the proof the sentence survived its own
-    drain instead of being replaced by, say, a PTY error that arrived
-    with it.
+    The once is pinned against a real compositor because `window_opened`
+    runs on every focus *and* unfocus; `app.set_window_focus` takes the
+    whole production focus route."""
+    for key in (None, "off", "claude, codex, grok, cursor, opencode"):
+        jail = Jail(short_root / (key or "none").split(",")[0], agent_hooks=key)
+        with jailed_ui(jail) as (proc, log):
+            wait_for_jailed_window(jail, proc, log)
+            wait_for_log_line(log, "agent retire finished", "the jailed UI's retire to report")
+            with Roost(str(jailed_socket(jail)), timeout=scaled_timeout(30)) as roost:
+                roost.app_set_window_focus(focus=False)
+                roost.app_set_window_focus(focus=True)
+                assert roost.call("app.dialog_dump", {}).get("dialog") is None, (
+                    "a launch raised a dialog"
+                )
+        body = log.read_text(errors="replace")
+        assert body.count("agent retire finished") == 1, body
+        if key == "off":
+            # The one sentence an `off` upgrader is owed, once: the
+            # agents Roost could now connect without a file stay off.
+            toast = wait_for_log_line(log, "agent retire toast shown", "the stay-off notice")
+            assert "They stay off" in toast, toast
+        else:
+            assert "agent retire toast shown" not in body, body
+        jail.assert_no_agent_file()
 
-    What it does not prove is that a frame was painted; nothing
-    observable from here does (the status banner reaches no IPC op, and
-    the screenshot harness reads pixels, not text). `noticed` then
-    carries the once-per-machine half: `ensure` reports an agent as
-    unannounced only while the record says so."""
-    jail = Jail(short_root)
 
-    with jailed_ui(jail) as (proc, log):
+def test_a_fenced_launch_leaves_an_old_entry_in_place(short_root):
+    """The startup retire under `ROOST_TEST_MODE=1` alone is refused: an
+    entry an older Roost wrote stays, and neither key moves. Seeded, so a
+    retire that ignored the fence would have something to remove."""
+    jail = Jail(short_root, agent_hooks="cursor")
+    assert run_agent(jail, "install", "cursor").returncode == 0
+    hooks = jail.agent_dirs["cursor"] / "hooks.json"
+    before = hooks.read_bytes()
+
+    with jailed_ui(jail, force=False) as (proc, log):
         wait_for_jailed_window(jail, proc, log)
-        toast = wait_for_log_line(
-            log,
-            "agent hooks toast shown",
-            "the jailed UI to put the agent-hooks toast on the banner",
-        )
-        # The retire runs first and narrows the key to the agents still
-        # delivered by file, so Cursor is the one the ensure wires.
-        assert "for cursor —" in toast, toast
-        # Roost has just edited five of the user's config files. The way
-        # back has to be in the sentence that says so (plan 064 §3.4).
-        assert "Agent Integration\u2026" in toast, toast
-        Roost._wait(
-            lambda: jail.record.exists()
-            and all(
-                entry.get("noticed") is True for entry in jail.read_record().values()
-            ),
-            30.0,
-            f"the jailed UI to record the toast in {jail.record}",
-        )
-        # Read after the process is gone (the context manager waits for
-        # its exit), so the flip cannot still be in flight.
+        wait_for_log_line(log, "agent retire finished", "the fenced retire to report")
 
-    record = jail.read_record()
-    assert sorted(record) == ["cursor"], record
-    for agent in ("cursor",):
-        assert record[agent]["noticed"] is True, (
-            f"{agent} was wired but the toast was never recorded as shown: {record[agent]}"
-        )
-        assert record[agent]["by"] == "local", record[agent]
-        for path in jail.owned_files(agent):
-            assert path.is_relative_to(jail.root), f"{agent} wrote outside the jail: {path}"
-            assert path.exists(), f"{agent}: {path} was recorded but not written"
-
-    # Claude is connected through the tab environment: nothing written.
-    assert not (jail.agent_dirs["claude"] / "settings.json").exists()
-
-    # One ensure per process, however many window events the compositor
-    # sent: `window_opened` also runs on every focus *and* unfocus, so
-    # without the latch a launch that gets a Focused event runs the whole
-    # five-agent wiring twice. How many window events arrive is the
-    # compositor's business, which is why the latch itself is pinned
-    # deterministically in `agent_hooks.rs`
-    # (`the_startup_ensure_runs_once_per_process`); this is the same
-    # claim against a real one.
-    body = log.read_text(errors="replace")
-    assert body.count("agent hooks startup ensure finished") == 1, body
-    assert body.count("agent retire finished") == 1, body
-
-    # And the second launch of the same machine says nothing at all. This
-    # is the other half of "once": the ensure finds every agent current,
-    # and `noticed` is what keeps it quiet. Asserted after the process is
-    # gone, so an absent line is an absence rather than a race.
-    with jailed_ui(jail) as (proc, second_log):
-        wait_for_jailed_window(jail, proc, second_log)
-        # The ensure is off-thread, so wait for the line it logs whether
-        # or not it has anything to announce — the drain that reports it
-        # is the same one that would toast.
-        Roost._wait(
-            lambda: "agent hooks startup ensure finished"
-            in second_log.read_text(errors="replace"),
-            30.0,
-            "the jailed UI's second startup ensure to report",
-        )
-    body = second_log.read_text(errors="replace")
-    assert "agent hooks toast shown" not in body, body
-    assert jail.read_record() == record, "a silent relaunch rewrote the record"
+    assert hooks.read_bytes() == before, "the fenced retire changed Cursor's hooks file"
+    assert jail.read_key() == "cursor", "the fenced retire carried the key over"
+    assert jail.read_integration() is None, "the fenced retire wrote the switches"
 
 
-def test_a_startup_that_leaves_an_agent_unwired_says_so(short_root):
-    """Plan 068 §3.6: an allowed, installed agent the startup ensure
-    could not wire is named in the toast, and never marked noticed.
+def test_the_startup_retire_announces_once(short_root):
+    """An upgrade from a Roost that wired every agent by file: the first
+    launch takes the entries out and says what replaced them, Cursor's
+    included, and the second launch says nothing.
 
-    Seeded through `roostctl agent ensure`, the Mac-app shape: all five
-    wired and unannounced, so the two broken agents have a `noticed:
-    false` entry a wrong `mark_noticed` would visibly flip. Then one of
-    each kind of problem: claude's settings file stops parsing (a skip),
-    and cursor's hooks file becomes a directory (a read that fails)."""
-    jail = Jail(short_root)
+    Seeded through `roostctl agent install`, the shape an older release
+    left. Claude's settings file is made unparseable, so its entry is one
+    the retire cannot be sure of and leaves for `agent status` to name.
+
+    The toast is read out of the UI's log, logged at the one place the
+    banner takes it (`App::show_agent_hooks_toast`), which runs at the
+    **end** of the engine-feed drain — so the line is also the proof the
+    sentence survived its own drain."""
+    jail = Jail(short_root, agent_hooks="claude, codex, grok, cursor, opencode")
     seeded = install_all_json(jail)
-    assert sorted(seeded["wired"]) == sorted(INSTALLABLE_AGENTS), seeded
+    assert sorted(seeded["wired"]) == sorted(CONNECTED_AGENTS), seeded
+    assert run_agent(jail, "install", "cursor").returncode == 0
     (jail.agent_dirs["claude"] / "settings.json").write_text("{ not json\n")
-    cursor_hooks = jail.agent_dirs["cursor"] / "hooks.json"
-    cursor_hooks.unlink()
-    cursor_hooks.mkdir()
-    before = jail.read_record()
 
     with jailed_ui(jail) as (proc, log):
         wait_for_jailed_window(jail, proc, log)
-        problem = wait_for_log_line(
-            log,
-            "agent hooks problem toast shown",
-            "the jailed UI to say which agent it could not wire",
-        )
         retired = wait_for_log_line(
             log,
             "agent retire toast shown",
             "the jailed UI to announce the entries it retired",
         )
 
-    # Cursor is the one agent still wired by file, and its file is
-    # broken. Claude's unreadable settings.json is a retire leftover, not
-    # a wiring problem: Claude needs no file now.
-    assert "couldn't set up cursor — run roostctl agent status" in problem, problem
-    assert "Codex and Grok report their status on their own" in retired, retired
     assert "OpenCode now connects" in retired, retired
+    assert "Codex and Grok report their status on their own" in retired, retired
+    assert "Cursor's CLI updates to Grok Build" in retired, retired
     assert "roostctl agent status lists it" in retired, retired
     after = jail.read_record()
-    assert after["cursor"] == before["cursor"], (
-        f"cursor's record moved though it was never announced: {after['cursor']}"
-    )
-    assert "codex" not in after and "grok" not in after and "opencode" not in after, after
+    for agent in ("codex", "grok", "opencode", "cursor"):
+        assert agent not in after, after
 
-
-def test_the_ui_wires_nothing_when_agent_hooks_is_off(short_root):
-    """`agent-hooks = off` stops the startup ensure before it opens a
-    file (W6).
-
-    This is the key the harness's own `fixtures/launcher.conf` sets, so
-    it is what stands between every other lane in this suite and the
-    developer's real `~/.claude/settings.json`. `off` at startup does not
-    *remove* anything either — a launch is not an instruction — which the
-    empty jail also shows: the record is never created."""
-    jail = Jail(short_root, agent_hooks="off")
-
-    with jailed_ui(jail) as (proc, log):
-        wait_for_jailed_window(jail, proc, log)
-
-    assert not jail.record.exists(), "`agent-hooks = off` still wrote the state record"
-    for agent in INSTALLABLE_AGENTS:
-        contents = sorted(p.name for p in jail.agent_dirs[agent].iterdir())
-        assert contents == [], f"`off` wrote into {agent}'s config dir: {contents}"
+    with jailed_ui(jail) as (proc, second_log):
+        wait_for_jailed_window(jail, proc, second_log)
+        wait_for_log_line(
+            second_log, "agent retire finished", "the second launch's retire to report"
+        )
+    assert "agent retire toast shown" not in second_log.read_text(errors="replace")
 
 
 def test_agent_set_without_local_goes_through_the_running_ui(short_root):
     """Bare `agent set` is the UI-routed form (plan 064 C6): it puts
-    `agent.set_hooks` to the running UI, which writes the key and
-    reconciles the files in *that* process's home.
-
-    Driven against a jailed UI rather than the harness's own, because
-    this verb really writes: the jailed launch is the one place in the
-    tree that lifts the install engine's test-mode refusal, and
-    everything it can reach is inside the jail.
+    `agent.set_hooks` to the running UI, which writes the switches in
+    *that* process's home and reaches no host.
 
     The offline probe first is what proves the routing rather than the
     effect. With nothing listening the verb has to fail — a `set` that
-    quietly fell back to `--local` would have written the key, the
-    record and claude's own file from exactly this argument.
+    quietly fell back to `--local` would have written the keys from
+    exactly this argument.
     """
-    jail = Jail(short_root, agent_hooks=None)
+    jail = Jail(short_root)
     sock = jailed_socket(jail)
 
     offline = run_agent(jail, "set", "claude,codex", socket=str(sock))
     assert offline.returncode != 0, offline.stdout + offline.stderr
-    assert jail.read_key() is None, "with no UI to dial, `set` wrote the local key anyway"
-    assert not jail.record.exists(), "with no UI to dial, `set` wired this machine anyway"
+    assert jail.read_integration() is None, "with no UI to dial, `set` wrote the keys anyway"
 
     with jailed_ui(jail) as (proc, log):
         wait_for_jailed_window(jail, proc, log)
-        applied = run_agent(jail, "set", "claude,cursor", "--json", socket=str(sock))
+        applied = run_agent(jail, "set", "claude,codex", "--json", socket=str(sock))
         assert applied.returncode == 0, applied.stdout + applied.stderr
         reply = json.loads(applied.stdout)
         assert reply["config_path"] == str(jail.config), reply
-        assert reply["local"]["wired"] == ["cursor"], reply
-        assert reply["local"]["errors"] == [], reply
-        # Nothing is saved in this UI's own registry, so there is no
-        # host to raise and the list is empty rather than absent.
+        assert reply["local"]["wired"] == [] and reply["local"]["errors"] == [], reply
         assert reply["hosts"] == [], reply
-        # The receipt, read off the log for `wait_for_log_line`'s reason.
-        toast = wait_for_log_line(
-            log,
-            "agent hooks toast shown",
-            "the jailed UI to put the agent.set_hooks receipt on the banner",
-        )
-        assert "for cursor" in toast, toast
-        assert "Agent Integration…" in toast, toast
+        wait_for_log_line(log, "agent.set_hooks applied", "the jailed UI to apply the set")
 
     # Read after the UI has exited, so nothing is still in flight.
-    assert jail.read_key() == "cursor"
-    assert jail.read_integration() == "claude, -codex, -grok, cursor, -opencode"
-    assert "ROOST_AGENT_HOOK" in (jail.agent_dirs["cursor"] / "hooks.json").read_text()
-    assert not (jail.agent_dirs["claude"] / "settings.json").exists()
-    # grok is present in the jail but was never named: "exactly this
-    # list" is the claim, not "everything installed".
-    assert not any(jail.agent_dirs["grok"].iterdir()), "the UI wired an agent nobody named"
+    assert jail.read_key() == "off"
+    assert jail.read_integration() == "claude, codex, -grok, -opencode"
+    jail.assert_no_agent_file()
 
 
-def test_agent_set_hooks_skips_a_name_this_build_cannot_wire(short_root):
-    """Plan 065 §3.1 on the UI socket, the sibling of the host op's rule.
+def test_agent_set_hooks_skips_a_name_this_build_does_not_connect(short_root):
+    """Plan 065 §3.1 on the UI socket, extended by DL-38.
 
     Driven over IPC rather than through `roostctl agent set`, which
-    parses its spec locally and so can never put an unknown name on the
-    wire — only a newer client can, which is the case this exists for.
-
-    Two arms. A mixed list applies the half this build knows and reports
-    the rest; a list of *only* unknown names answers `ok` having written
-    nothing at all — no key, no dotfile — because an error there is a
-    client that can never grow past it.
+    parses its spec locally and refuses both shapes — only an older or a
+    newer client can put them on the wire, which is the case this exists
+    for. A name this build has no adapter for is skipped `unknown`, a
+    retired one (`cursor`) is skipped `retired`, and the rest is applied;
+    a list of only such names answers `ok` having written nothing.
     """
-    jail = Jail(short_root, agent_hooks=None)
+    jail = Jail(short_root)
     sock = jailed_socket(jail)
 
     with jailed_ui(jail) as (proc, log):
         wait_for_jailed_window(jail, proc, log)
         with Roost(str(sock), timeout=scaled_timeout(30)) as roost:
-            alone = roost.call("agent.set_hooks", {"agents": ["gemini", "amp"]})
+            alone = roost.call("agent.set_hooks", {"agents": ["gemini", "cursor"]})
             assert alone["local"]["wired"] == [], alone
             assert alone["local"]["skipped"] == [
                 {"agent": "gemini", "reason": "unknown"},
-                {"agent": "amp", "reason": "unknown"},
+                {"agent": "cursor", "reason": "retired"},
             ], alone
             assert alone["hosts"] == [], alone
-            assert jail.read_key() is None, "an unknown-only list wrote the key"
-            assert not jail.record.exists(), "an unknown-only list wired something"
+            assert jail.read_integration() is None, "a nothing-to-do list wrote the switches"
 
-            mixed = roost.call("agent.set_hooks", {"agents": ["cursor", "gemini"]})
-            assert mixed["local"]["wired"] == ["cursor"], mixed
+            mixed = roost.call("agent.set_hooks", {"agents": ["codex", "cursor", "gemini"]})
             assert {"agent": "gemini", "reason": "unknown"} in mixed["local"]["skipped"], mixed
+            assert {"agent": "cursor", "reason": "retired"} in mixed["local"]["skipped"], mixed
 
     # Read after the UI has exited, so nothing is still in flight. The
-    # key is what was applied: `agent.set_hooks` replaces it, so the name
-    # it could not act on is not carried into an answer the user gave.
-    assert jail.read_key() == "cursor"
-    assert "ROOST_AGENT_HOOK" in (jail.agent_dirs["cursor"] / "hooks.json").read_text()
+    # switches are what was applied: `agent.set_hooks` replaces them, so a
+    # name it could not act on is not carried into the answer.
+    assert jail.read_integration() == "-claude, codex, -grok, -opencode"
+    jail.assert_no_agent_file()
 
 
 def holds_open(pid: int, path: Path) -> bool:
@@ -1526,14 +1393,8 @@ def test_two_overlapping_applies_land_in_request_order(short_root):
     writes by the test-mode delay seam, and the second is sent while it
     is held. Independently spawned tasks would run the second to
     completion first and leave `claude` — the *older* answer — on disk.
-    The second names Cursor, the one agent still wired by file, so the
-    winning apply has a receipt to show.
-
-    The receipt is asserted too, and it is the other half of the same
-    rule: only the newest ticket reaches the banner, so the superseded
-    apply says nothing at all.
     """
-    jail = Jail(short_root, agent_hooks=None)
+    jail = Jail(short_root)
     sock = jailed_socket(jail)
 
     with jailed_ui(jail, extra_env={"ROOST_TEST_AGENT_HOOKS_DELAY_MS": "3000"}) as (proc, log):
@@ -1543,21 +1404,13 @@ def test_two_overlapping_applies_land_in_request_order(short_root):
         # moment it takes it, which is what makes "the second was sent
         # while the first was in flight" true rather than likely.
         wait_for_log_line(log, "agent.set_hooks queued", "the first apply to be queued")
-        second = run_agent(jail, "set", "cursor", socket=str(sock))
+        second = run_agent(jail, "set", "codex", socket=str(sock))
         assert second.returncode == 0, second.stdout + second.stderr
         done = first.communicate(timeout=scaled_timeout(60))
         assert first.returncode == 0, done
 
-        toast = wait_for_log_line(
-            log,
-            "agent hooks toast shown",
-            "the jailed UI to put the agent.set_hooks receipt on the banner",
-        )
-        assert "for cursor" in toast, toast
-
-    assert jail.read_key() == "cursor", jail.config.read_text()
-    assert any(jail.agent_dirs["cursor"].iterdir()), "the winning apply wired nothing"
-    assert not any(jail.agent_dirs["claude"].iterdir()), "an apply wrote claude's settings"
+    assert jail.read_integration() == "-claude, codex, -grok, -opencode", jail.config.read_text()
+    jail.assert_no_agent_file()
 
 
 def wait_for_agent_hooks_card(roost: Roost) -> dict:
@@ -1612,64 +1465,6 @@ def test_a_superseded_apply_still_moves_the_running_key(short_root):
         assert first.returncode == 0, done
         assert jail.read_integration() == "claude, -codex, -grok, -opencode", (
             jail.config.read_text()
-        )
-
-        jail.config.chmod(0o000)
-        try:
-            with Roost(str(sock), timeout=scaled_timeout(30)) as roost:
-                roost.palette_dismiss()
-                roost.palette_open()
-                roost.palette_activate("agent_hooks")
-                roost.palette_dismiss()
-                card = wait_for_agent_hooks_card(roost)
-        finally:
-            jail.config.chmod(0o600)
-
-    rows = {row["agent"]: row for row in card["rows"]}
-    assert rows["claude"]["on"] is True, (
-        f"the UI still holds the key it launched with, not the one on disk: {card}"
-    )
-    assert rows["codex"]["on"] is False, card
-
-
-def test_a_failure_after_the_key_write_still_moves_the_running_key(short_root):
-    """#491: an apply that writes the key and then fails answers its
-    caller with an error naming the key now on disk — and the running UI
-    takes that key anyway.
-
-    The failure is a real one rather than a seam: a directory where the
-    state record belongs. Nothing reads the record before the key is
-    written, so the run fails only once the key has landed.
-
-    The running value is read the way the superseded-apply case above
-    reads it: the preferences card falls back to it when `config.conf`
-    cannot be read. A UI that dropped the failed apply would still hold
-    the `off` it launched with.
-    """
-    jail = Jail(short_root, agent_hooks="off", present=("claude", "codex"))
-    sock = jailed_socket(jail)
-
-    with jailed_ui(jail) as (proc, log):
-        wait_for_jailed_window(jail, proc, log)
-        jail.record.mkdir()
-        try:
-            failed = run_agent(jail, "set", "claude", socket=str(sock))
-        finally:
-            jail.record.rmdir()
-        assert failed.returncode != 0, failed.stdout + failed.stderr
-        assert (
-            "the agent-integration key `claude, -codex, -grok, -opencode` is already on disk"
-            in failed.stderr
-        ), failed.stderr
-        assert jail.read_integration() == "claude, -codex, -grok, -opencode", (
-            jail.config.read_text()
-        )
-        # Logged after the key is taken, so the card below cannot open
-        # ahead of it.
-        wait_for_log_line(
-            log,
-            "agent.set_hooks failed after writing the key",
-            "the jailed UI to take the key a failed apply left on disk",
         )
 
         jail.config.chmod(0o000)

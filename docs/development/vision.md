@@ -60,8 +60,9 @@ As of v0.1.0 (2026-11-07):
 - **Agent awareness.** Tab state and notifications come from what
   agents and shells write to the terminal (OSC 133, OSC 7501, OSC
   9/99/777) and from agent hooks Roost delivers through the tab's
-  environment, writing no agent's config but Cursor's, an opt-in
-  ([DL-36](decision-history.md#dl-36-roost-connects-agents-without-writing-their-configs-2026-11-08)). The sidebar has an Agents panel.
+  environment, writing no agent's config
+  ([DL-36](decision-history.md#dl-36-roost-connects-agents-without-writing-their-configs-2026-11-08),
+  [DL-38](decision-history.md#dl-38-cursor-is-retired-roost-writes-no-agent-config-on-its-own-2026-12-05)). The sidebar has an Agents panel.
 - **A scriptable surface.** `roostctl`, the JSON IPC socket and the
   agent skill reach every op the window does. One agent coordinating
   several in tabs is a supported use of it
@@ -304,9 +305,11 @@ reload (#708, #709). Note: `discovery/backlog-triage-2026-11.md`.
 **Agent integration, after the config writes.** The main feature
 track. Its first step shipped: Roost no longer writes agents' configs.
 Claude Code and OpenCode get their hooks through the tab's environment,
-Codex and Grok report over OSC 7501, Cursor's hooks file is an opt-in,
-and the entries older releases wrote are retired
-([DL-36](decision-history.md#dl-36-roost-connects-agents-without-writing-their-configs-2026-11-08)). Next is making the integration better. A dead
+Codex, Grok and Antigravity report over OSC 7501, Cursor is retired
+now that its CLI is Grok Build, and the entries older releases wrote
+are removed
+([DL-36](decision-history.md#dl-36-roost-connects-agents-without-writing-their-configs-2026-11-08),
+[DL-38](decision-history.md#dl-38-cursor-is-retired-roost-writes-no-agent-config-on-its-own-2026-12-05)). Next is making the integration better. A dead
 agent's process now ends its ownership (#621) and its OSC 7501 records,
 in shells with no prompt marks too (#519), and an agent that reports
 nothing is named by its process; next is how a tab presents what OSC
@@ -398,8 +401,9 @@ its record there and a row here, in the PR that builds it.
 | [33](decision-history.md#dl-33-the-swift-app-is-retired-iced-is-the-only-desktop-ui-2026-11-03) | Swift retired; iced is the one desktop UI | 2026-11-03 | Current | Shipped in v0.1.0. |
 | [34](decision-history.md#dl-34-a-mobile-client-of-roost-session-2026-11-03) | A mobile client of `roost-session` | 2026-11-03 | Current | A prototype shipped in v0.1.0. |
 | [35](decision-history.md#dl-35-split-panes-leave-the-non-goals-under-discovery-2026-11-08) | Split panes leave the non-goals | 2026-11-08 | Current | Not a non-goal, not planned; a tab is one terminal. |
-| [36](decision-history.md#dl-36-roost-connects-agents-without-writing-their-configs-2026-11-08) | Agents connect without config writes | 2026-11-08 | Current | Env for Claude Code and OpenCode, 7501 for Codex and Grok, Cursor opt-in; gx dropped. |
+| [36](decision-history.md#dl-36-roost-connects-agents-without-writing-their-configs-2026-11-08) | Agents connect without config writes | 2026-11-08 | Amended (DL-38) | Env for Claude Code and OpenCode, 7501 for Codex and Grok; gx dropped. |
 | [37](decision-history.md#dl-37-coordinating-agents-is-supported-through-the-op-set-and-the-skill-2026-12-04) | Coordinating agents: the op set and the skill | 2026-12-04 | Current | Supported; Roost is not an orchestrator. The skill installs by the `cli-skills` convention. |
+| [38](decision-history.md#dl-38-cursor-is-retired-roost-writes-no-agent-config-on-its-own-2026-12-05) | Cursor retired; no config writes of Roost's own | 2026-12-05 | Current | Cursor's CLI is Grok Build; its entries are retired. Nothing is wired automatically; `agy` is named. |
 
 ## Related docs
 

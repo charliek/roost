@@ -45,8 +45,8 @@ the launcher with deterministic commands.
 | `macos-auto-secure-input` | bool | `true` | Turn Secure Keyboard Entry on while the active tab is at a password prompt. Read on macOS only. See [Secure Keyboard Entry](#secure-keyboard-entry). |
 | `macos-secure-input-indication` | bool | `true` | Show a lock at the right end of the tab band while Secure Keyboard Entry is on. Read on macOS only. See [Secure Keyboard Entry](#secure-keyboard-entry). |
 | `macos-secure-keyboard-entry` | bool | `false` | Keep Secure Keyboard Entry on whenever Roost is the active app. Written by the menu's **Secure Keyboard Entry** row, the palette's **Toggle Secure Keyboard Entry** and the `toggle_secure_input` action. Read on macOS only. See [Secure Keyboard Entry](#secure-keyboard-entry). |
-| `agent-integration` | departures from the defaults \| `off` \| absent | absent (the defaults: every agent but Cursor on) | Which coding agents Roost connects: Claude Code and OpenCode through the tab environment, Codex and Grok over OSC 7501, Cursor by writing its `hooks.json`. See [the dedicated section below](#agent-integration) and the [Agent integration](../guides/agents.md) guide. |
-| `agent-hooks` | agent list \| `off` \| absent | absent | The older key, now a shadow Roost writes as the agents it connects by file (`cursor` or `off`), and reads only to carry an earlier answer over. See [below](#agent-hooks). |
+| `agent-integration` | departures from the defaults \| `off` \| absent | absent (the defaults: every agent on) | Which coding agents Roost connects: Claude Code and OpenCode through the tab environment, Codex and Grok over OSC 7501. See [the dedicated section below](#agent-integration) and the [Agent integration](../guides/agents.md) guide. |
+| `agent-hooks` | agent list \| `off` \| absent | absent | The older key, now a shadow Roost writes as `off`, and reads only to carry an earlier answer over. See [below](#agent-hooks). |
 | `local-backend` | `in-process \| session` | `in-process` for an existing setup; `session` on a genuinely fresh install | Where the tabs you start in the Roost window run. See [the dedicated section below](#local-backend). |
 | `chrome-accent` | `system \| #rrggbb` | `system` | The accent color of the window chrome: the active tab and project, notification dots, focus rings. See [the dedicated section below](#chrome-accent). |
 
@@ -340,9 +340,8 @@ seen. Turn on `macos-secure-keyboard-entry` for those.
 ## `agent-integration`
 
 Which coding agents Roost connects, whatever the way: a plugin in the
-tab environment (Claude Code, OpenCode), the agent's own OSC 7501
-reports (Codex, Grok), or entries Roost writes into the agent's file
-(Cursor). See [Agent integration](../guides/agents.md) for what each
+tab environment (Claude Code, OpenCode), or the agent's own OSC 7501
+reports (Codex, Grok). See [Agent integration](../guides/agents.md) for what each
 means. Read at every tab spawn, so a change reaches the next tab.
 
 ```conf
@@ -351,21 +350,21 @@ agent-integration = -opencode   # departures from the defaults, or off
 
 | Value | Effect |
 |---|---|
-| absent or empty | **The defaults**: every agent on except Cursor. A fresh install starts here, and no card is shown unless Cursor is installed (its opt-in is still unanswered). |
-| `name` | Turns that agent on (`cursor` is the only one that is off by default). |
+| absent or empty | **The defaults**: every agent on. A fresh install starts here. |
+| `name` | Turns that agent on. |
 | `-name` | Turns that agent off. |
-| `off` (also `false`, `no`, `none`) | Every agent off, as the whole value or as a token: `off, cursor` is only Cursor. |
+| `off` (also `false`, `no`, `none`) | Every agent off, as the whole value or as a token: `off, claude` switches on only Claude Code. Codex and Grok still report over OSC 7501 while off (below). |
 
 **Departures, not a list.** An agent the value doesn't name keeps its
 default, so an agent a later release adds is not switched off by a value
 written before it existed. Tokens are trimmed and lowercased, the last
 token for a name wins, and a name this build doesn't know is kept and
-changes nothing. The Agent Integration card's Apply and `roostctl agent
-set` write a full value (every default-on agent named, on or off).
+changes nothing; so does `cursor`, which a release before Cursor was
+retired could write. The Agent Integration card's Apply and `roostctl
+agent set` write a full value (every agent named, on or off).
 
 **What off means.** Claude Code or OpenCode off: the next tab gets no
-plugin variable. Cursor off: its file entries are removed. Codex or Grok
-off: recorded, but no effect yet, because both report over OSC 7501 on
+plugin variable. Codex or Grok off: recorded, but no effect yet, because both report over OSC 7501 on
 their own.
 
 **An unreadable `config.conf`** gives new tabs no agent plugins, since
@@ -374,21 +373,20 @@ the file might say `off`.
 ## `agent-hooks`
 
 The older key, from releases that wrote hook entries into every agent's
-own files. It is now a **shadow**: Roost writes it as the agents it
-still connects by file (`cursor`, or `off`) and reads it only to carry
-an earlier answer over:
+own files. It is now a **shadow**: Roost writes it as `off` and reads
+it only to carry an earlier answer over:
 
 - With no `agent-integration`, an answered `agent-hooks` decides:
   `off` is every agent off and a list is those agents on, the rest off.
   The first launch of this release writes the same answer into
-  `agent-integration` and narrows `agent-hooks` to the shadow. See
+  `agent-integration` and sets `agent-hooks` to `off`. See
   [Upgrading: the retire](../guides/agents.md#upgrading-the-retire).
-- An older Roost on the same machine reads only `agent-hooks`. Narrowed
-  to the file agents, it no longer tells that Roost to wire Claude's
-  file, so the two builds don't take turns adding and removing entries.
+- An older Roost on the same machine reads only `agent-hooks`. Set to
+  `off`, it no longer tells that Roost to wire any agent's file, so the
+  two builds don't take turns adding and removing entries.
 
 ```conf
-agent-hooks = cursor   # written by Roost; a list, off, or absent
+agent-hooks = off   # written by Roost; a list, off, or absent
 ```
 
 The parsing rules are unchanged: names trim, lowercase, de-duplicate and
@@ -397,13 +395,9 @@ kept and warned about; `off`/`false`/`no` is off; the retired
 `auto`/`on`/`true`/`yes`, or a value naming no known agent, reads as
 unanswered with a warning.
 
-**Over a connected host session** a client still raises the host's
-`agent-hooks` key, never lowering it, and a host whose key is `off` or
-unanswered is raised anyway: a host has no screen to ask on. Since the
-key now names only Cursor, that raise is Cursor's file opt-in; a host's
-Claude Code and OpenCode follow the host's own `agent-integration`.
-Lowering a host is done on that machine (`roostctl agent set` or
-`uninstall` run there). See [Agent integration → Remote
+**A host keeps its own keys.** A connecting client no longer changes
+them; run `roostctl agent set <list|off> --local` on the host to change its
+switches. See [Agent integration → Remote
 hosts](../guides/agents.md#remote-hosts).
 
 ## `local-backend`
@@ -494,10 +488,10 @@ command = label="Claude" run="claude --resume"
 # its rows on `list` and acts on the choice on `activate`:
 provider = label="Open shed" run="~/.config/roost/providers/shed.sh"
 
-# Left absent (the default), Roost connects every agent but Cursor
-# without writing to their settings files. Record departures only:
-# here, OpenCode off and Cursor's hooks.json opt-in on.
-agent-integration = -opencode, cursor
+# Left absent (the default), Roost connects every agent without
+# writing to their settings files. Record departures only: here,
+# OpenCode off.
+agent-integration = -opencode
 ```
 
 See [Extending Roost](../guides/extending.md) for the full `command =` /

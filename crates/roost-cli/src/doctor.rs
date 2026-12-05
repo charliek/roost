@@ -32,7 +32,6 @@ use roost_agent::Agent;
 use roost_agent_install::tab_env::ClaudePolicy;
 use roost_agent_install::{
     owned_commands, Home as AgentHome, Status as AgentInstallStatus, TrustEntry,
-    ALL_AGENTS as ALL_INSTALL_AGENTS,
 };
 use roost_ipc::agent::{
     is_live, AgentLifecycle, DropReason, DroppedReports, OwnershipAction, ShellState,
@@ -205,13 +204,16 @@ const DOC_TARGETS: &[(&str, Doc)] = &[
         doc!("guides/agents", "the-agent-integration-card"),
     ),
     ("agent.grok.owning", doc!("guides/agents", "ownership")),
-    ("agent.cursor.wired", doc!("guides/agents", "commands")),
-    ("agent.cursor.owning", doc!("guides/agents", "ownership")),
     (
         "agent.opencode.wired",
         doc!("guides/agents", "the-agent-integration-card"),
     ),
     ("agent.opencode.owning", doc!("guides/agents", "ownership")),
+    (
+        "agent.cursor.wired",
+        doc!("guides/agents", "cursor-is-grok-build-now"),
+    ),
+    ("agent.cursor.owning", doc!("guides/agents", "ownership")),
     (
         "session.old_path",
         doc!("reference/paths", "session-profile"),
@@ -3423,7 +3425,7 @@ fn agent_wired_ids(agent: Agent) -> (&'static str, &'static str) {
         Agent::Claude => ("agent.claude.wired", "Claude Code — wired"),
         Agent::Codex => ("agent.codex.wired", "Codex — wired"),
         Agent::Grok => ("agent.grok.wired", "Grok — wired"),
-        Agent::Cursor => ("agent.cursor.wired", "Cursor — wired"),
+        Agent::Cursor => ("agent.cursor.wired", "Cursor — retired"),
         Agent::Opencode => ("agent.opencode.wired", "OpenCode — wired"),
     }
 }
@@ -3442,35 +3444,9 @@ fn agent_status_row(inputs: &Inputs, agent: Agent) -> Option<&AgentInstallStatus
     inputs.agent_status.iter().find(|s| s.agent == agent)
 }
 
-/// `warning`s a [`AgentInstallStatus`] carries, redacted and joined —
-/// the readable line the plan asks for behind "a modified Roost entry"
-/// and "the state record was unreadable".
-fn agent_warnings_suffix(warnings: &[roost_agent_install::Warning]) -> String {
-    if warnings.is_empty() {
-        return String::new();
-    }
-    format!(
-        "; {}",
-        warnings
-            .iter()
-            .map(|w| redact(&w.to_string()))
-            .collect::<Vec<_>>()
-            .join("; ")
-    )
-}
-
-/// `present`, whether the entries are actually in the agent's own files,
-/// the integration version Roost's state record claims, and any skip
-/// reason or warning the install engine already computed — doctor never
-/// recomputes any of it, only renders it (plan 046 §3.7).
-///
-/// The record and the disk are **two sources**, and this reports them as
-/// two. A record deleted with `~/.config/roost` while the entries are
-/// still installed is not "not wired", and a record still saying v1 over
-/// entries that are current is not a clean `wired@v1`. Either one
-/// rendered alone is a check that reads healthy while the thing it names
-/// is wrong, so a disagreement is named rather than resolved — the
-/// remedy for all of them is the same `agent ensure`.
+/// `present`, how the agent is connected, and what the retire of its old
+/// file entries did — doctor never recomputes any of it, only renders
+/// what the install engine read (plan 046 §3.7).
 fn agent_wired_check(inputs: &Inputs, agent: Agent) -> Check {
     let (id, title) = agent_wired_ids(agent);
     let Some(row) = agent_status_row(inputs, agent) else {
@@ -3487,80 +3463,19 @@ fn agent_wired_check(inputs: &Inputs, agent: Agent) -> Check {
     if !row.present {
         return check(id, title, Status::Skipped, "not installed");
     }
-    if !roost_agent_install::FILE_AGENTS.contains(&agent) {
-        let (status, detail) = no_file_detail(row, inputs.claude_policy.as_ref());
-        return check(id, title, status, detail);
-    }
-    let suffix = agent_warnings_suffix(&row.warnings);
-    if let Some(reason) = &row.skipped {
-        return check(
-            id,
-            title,
-            Status::Fail,
-            format!("{}{suffix}", redact(&reason.to_string())),
-        );
-    }
-    let (status, detail) = match (row.entries_on_disk, row.wired, row.up_to_date) {
-        (false, None, _) if !row.on => (
-            Status::Skipped,
-            format!(
-                "present, switched off: {} is opt-in, since Roost connects it by writing its \
-                 hooks file — Agent Integration… or `roostctl agent install {}` turns it on",
-                roost_ui_model::agent_palette::agent_display_name(agent.source()),
-                agent.source()
-            ),
-        ),
-        (false, None, _) => (
-            Status::Warn,
-            "present and switched on, but not wired — run `roostctl agent ensure`".to_string(),
-        ),
-        (false, Some(v), _) => (
-            Status::Warn,
-            format!(
-                "the state record says wired@v{v}, but no Roost entry is in {}'s own config — \
-                 run `roostctl agent ensure`",
-                agent.source()
-            ),
-        ),
-        (true, None, _) => (
-            Status::Warn,
-            format!(
-                "wired in {}'s own config, but Roost's state record has no entry for it — run \
-                 `roostctl agent ensure`",
-                agent.source()
-            ),
-        ),
-        (true, Some(v), false) => (
-            Status::Warn,
-            format!("wired@v{v}, out of date — run `roostctl agent ensure`"),
-        ),
-        (true, Some(v), true) if v != roost_agent_install::INTEGRATION_VERSION => (
-            Status::Warn,
-            format!(
-                "the entries in {}'s own config are current (v{}), but Roost's state record \
-                 still says v{v} — run `roostctl agent ensure`",
-                agent.source(),
-                roost_agent_install::INTEGRATION_VERSION
-            ),
-        ),
-        (true, Some(v), true) => (Status::Ok, format!("wired@v{v}")),
-    };
-    // A modified-entry or unreadable-record warning is worth surfacing
-    // even when the wiring itself is otherwise current.
-    let status = if status == Status::Ok && !row.warnings.is_empty() {
-        Status::Warn
-    } else {
-        status
-    };
-    check(id, title, status, format!("{detail}{suffix}"))
+    let (status, detail) = no_file_detail(row, inputs.claude_policy.as_ref());
+    check(id, title, status, detail)
 }
 
-/// An agent this build connects without a user file: what the retire of
-/// its old file entries did, and what it left. Any Roost entry still in
-/// the agent's file runs beside the env plugin, so every event arrives
-/// twice; that is the cause doctor names.
+/// What the retire of an agent's old file entries did, and what it left.
+/// Any Roost entry still in a connected agent's file runs beside the env
+/// plugin or OSC 7501, so every event arrives twice; that is the cause
+/// doctor names. A retired agent has its own reading ([`retired_detail`]).
 fn no_file_detail(row: &AgentInstallStatus, policy: Option<&ClaudePolicy>) -> (Status, String) {
     let agent = row.agent.source();
+    if roost_agent_install::Delivery::of(row.agent) == roost_agent_install::Delivery::Retired {
+        return retired_detail(row);
+    }
     let policy = policy.filter(|_| row.agent == Agent::Claude && row.on);
     if let Some(ClaudePolicy::Blocked(why)) = policy {
         // Doctor's line for a policy the one-time toast told once.
@@ -3644,6 +3559,48 @@ fn no_file_detail(row: &AgentInstallStatus, policy: Option<&ClaudePolicy>) -> (S
             Status::Ok,
             format!(
                 "{delivery}; nothing written · old entries retired (v{}) · backup {}",
+                retired.version,
+                redact(&retired.backups[retired.backups.len() - 1])
+            ),
+        ),
+        None => (Status::Ok, format!("{delivery}; nothing written")),
+    }
+}
+
+/// A retired agent (DL-38): Roost connects it no more, so the only thing
+/// to say is whether Roost's old entries are in its file now. Cursor's
+/// do not double anything — Grok Build, which `cursor-agent` now runs,
+/// runs none of them — but while one is there Grok asks for folder trust
+/// in every folder. A file that could not be read is not called clean.
+fn retired_detail(row: &AgentInstallStatus) -> (Status, String) {
+    let agent = row.agent.source();
+    let delivery = crate::agent_install::delivery_phrase(roost_agent_install::Delivery::Retired);
+    if let Some(reason) = &row.skipped {
+        return (
+            Status::Warn,
+            format!(
+                "{delivery}; Roost could not read its hooks file ({}), so it cannot say \
+                 whether Roost's old entries are still there — repair the file, then check \
+                 `roostctl agent status`",
+                redact(&reason.to_string())
+            ),
+        );
+    }
+    if row.came_back || row.entries_on_disk {
+        return (
+            Status::Warn,
+            format!(
+                "{delivery}; Roost's old entries are still in its hooks file, where Grok Build \
+                 runs none of them and asks for folder trust because of them — `roostctl agent \
+                 uninstall {agent}` removes them (keep them only for the legacy {agent} CLI)"
+            ),
+        );
+    }
+    match row.retired.as_ref().filter(|r| !r.backups.is_empty()) {
+        Some(retired) => (
+            Status::Ok,
+            format!(
+                "{delivery}; old entries retired (v{}) · backup {}",
                 retired.version,
                 redact(&retired.backups[retired.backups.len() - 1])
             ),
@@ -3842,7 +3799,7 @@ fn agent_claude_legacy_settings_check(inputs: &Inputs) -> Check {
 
 fn agent_checks(inputs: &Inputs, tabs: Option<&TabListResult>, model: AgentModel) -> Vec<Check> {
     let mut out = vec![hook_binary_check(inputs)];
-    for agent in ALL_INSTALL_AGENTS {
+    for agent in roost_agent_install::every_agent() {
         out.push(agent_wired_check(inputs, agent));
         if agent == Agent::Codex {
             out.push(agent_codex_trust_check(inputs));
@@ -6613,13 +6570,12 @@ mod tests {
         }
     }
 
-    /// Every agent wired at the current version, trusted (codex), owning
-    /// a tab of its own, and no legacy Claude leftovers — the one
-    /// fixture where the whole `agents` section rolls up to `ok`. Five
-    /// tabs, one per agent, because ownership is one source per tab.
+    /// Every agent connected, trusted (codex), owning a tab of its own,
+    /// a clean retired Cursor, and no legacy Claude leftovers — the one
+    /// fixture where the whole `agents` section rolls up to `ok`. One tab
+    /// per agent, because ownership is one source per tab.
     fn agents_fully_wired() -> Inputs {
-        let tabs: Vec<Tab> = ALL_INSTALL_AGENTS
-            .iter()
+        let tabs: Vec<Tab> = roost_agent_install::every_agent()
             .enumerate()
             .map(|(i, agent)| Tab {
                 ownership: Some(Ownership {
@@ -6633,17 +6589,14 @@ mod tests {
             .collect();
         Inputs {
             tab_list: Ok(tab_list(&tabs)),
-            agent_status: ALL_INSTALL_AGENTS
-                .iter()
+            agent_status: roost_agent_install::every_agent()
                 .map(|agent| AgentInstallStatus {
-                    agent: *agent,
+                    agent,
                     present: true,
-                    // Only the file agents carry entries now; any other
-                    // agent's is a leftover that doubles its events.
-                    entries_on_disk: roost_agent_install::FILE_AGENTS.contains(agent),
-                    wired: roost_agent_install::FILE_AGENTS
-                        .contains(agent)
-                        .then_some(roost_agent_install::INTEGRATION_VERSION),
+                    // No agent carries entries now; any one's is a
+                    // leftover that doubles its events.
+                    entries_on_disk: false,
+                    wired: None,
                     up_to_date: true,
                     noticed: true,
                     allowed: true,
@@ -7381,10 +7334,10 @@ mod tests {
             ("agent.codex.owning", "Codex — owning a tab"),
             ("agent.grok.wired", "Grok — wired"),
             ("agent.grok.owning", "Grok — owning a tab"),
-            ("agent.cursor.wired", "Cursor — wired"),
-            ("agent.cursor.owning", "Cursor — owning a tab"),
             ("agent.opencode.wired", "OpenCode — wired"),
             ("agent.opencode.owning", "OpenCode — owning a tab"),
+            ("agent.cursor.wired", "Cursor — retired"),
+            ("agent.cursor.owning", "Cursor — owning a tab"),
             ("session.old_path", "Session at an old path"),
             ("cli.on_path", "`roostctl` on PATH"),
         ];
@@ -8009,171 +7962,91 @@ mod tests {
             "not installed"
         );
 
-        // Present, never wired.
-        let unwired = Inputs {
-            agent_status: vec![make_agent_status(
-                Agent::Cursor,
-                true,
-                false,
-                None,
-                false,
-                None,
-                vec![],
-            )],
+        // Present: Cursor is retired (DL-38), so a clean one is fine,
+        // and one still carrying Roost's entries is a warning that names
+        // the folder-trust cost and the remedy, never "not wired".
+        let row = |entries_on_disk, retired| Inputs {
+            agent_status: vec![AgentInstallStatus {
+                entries_on_disk,
+                retired,
+                on: false,
+                ..make_agent_status(Agent::Cursor, true, false, None, false, None, vec![])
+            }],
             ..healthy()
         };
-        let c = find(&evaluate(&unwired), "agent.cursor.wired").clone();
-        assert_eq!(c.status, Some(Status::Warn));
-        assert!(c.detail.contains("not wired"), "{}", c.detail);
-
-        // Wired, stale integration version.
-        let stale = Inputs {
-            agent_status: vec![make_agent_status(
-                Agent::Cursor,
-                true,
-                true,
-                Some(1),
-                false,
-                None,
-                vec![],
-            )],
-            ..healthy()
-        };
-        let c = find(&evaluate(&stale), "agent.cursor.wired").clone();
-        assert_eq!(c.status, Some(Status::Warn));
-        assert!(c.detail.contains("out of date"), "{}", c.detail);
-
-        // Wired and current.
-        let current = Inputs {
-            agent_status: vec![make_agent_status(
-                Agent::Cursor,
-                true,
-                true,
-                Some(roost_agent_install::INTEGRATION_VERSION),
-                true,
-                None,
-                vec![],
-            )],
-            ..healthy()
-        };
-        let c = find(&evaluate(&current), "agent.cursor.wired").clone();
-        assert_eq!(c.status, Some(Status::Ok));
-        assert_eq!(
-            c.detail,
-            format!("wired@v{}", roost_agent_install::INTEGRATION_VERSION)
-        );
-
-        // Record and disk disagreeing, both ways round. Neither may
-        // render as `ok`, and neither may render as the plain "present,
-        // not wired" that sends the user to reinstall.
-        let record_lost = Inputs {
-            agent_status: vec![make_agent_status(
-                Agent::Cursor,
-                true,
-                true,
-                None,
-                true,
-                None,
-                vec![],
-            )],
-            ..healthy()
-        };
-        let c = find(&evaluate(&record_lost), "agent.cursor.wired").clone();
-        assert_eq!(c.status, Some(Status::Warn));
+        let clean = find(&evaluate(&row(false, None)), "agent.cursor.wired").clone();
+        assert_eq!(clean.status, Some(Status::Ok), "{}", clean.detail);
         assert!(
-            c.detail.contains("state record has no entry"),
+            clean.detail.contains("no longer connected"),
             "{}",
-            c.detail
-        );
-        assert!(
-            !c.detail.contains("present, not wired"),
-            "the entries are right there: {}",
-            c.detail
+            clean.detail
         );
 
-        let record_only = Inputs {
-            agent_status: vec![make_agent_status(
-                Agent::Cursor,
-                true,
-                false,
-                Some(roost_agent_install::INTEGRATION_VERSION),
-                false,
-                None,
-                vec![],
-            )],
-            ..healthy()
+        let backed_up = roost_agent_install::retire::Retired {
+            version: roost_agent_install::RETIRE_VERSION,
+            at: 1,
+            complete: true,
+            misses: 0,
+            changed: vec!["/home/u/.cursor/hooks.json".into()],
+            backups: vec!["/home/u/.config/roost/agent-backups/v4/cursor/x".into()],
+            leftovers: Vec::new(),
+            noticed: true,
         };
-        let c = find(&evaluate(&record_only), "agent.cursor.wired").clone();
-        assert_eq!(c.status, Some(Status::Warn));
-        assert!(c.detail.contains("no Roost entry is in"), "{}", c.detail);
-
-        // Current entries under a stale record version. `up_to_date`
-        // alone would paint this green at the version the record
-        // happens to remember.
-        let stale_record = Inputs {
-            agent_status: vec![make_agent_status(
-                Agent::Cursor,
-                true,
-                true,
-                Some(1),
-                true,
-                None,
-                vec![],
-            )],
-            ..healthy()
-        };
-        let c = find(&evaluate(&stale_record), "agent.cursor.wired").clone();
-        assert_eq!(c.status, Some(Status::Warn), "{}", c.detail);
-        assert!(c.detail.contains("still says v1"), "{}", c.detail);
-
-        // A skip reason from the install engine (unparseable, foreign
-        // file, …) is a doctor-visible Fail, not a silent no-op.
-        let skip = Inputs {
-            agent_status: vec![make_agent_status(
-                Agent::Cursor,
-                true,
-                false,
-                None,
-                false,
-                Some(roost_agent_install::SkipReason::ForeignFile {
-                    path: PathBuf::from("/home/u/.claude/settings.json"),
-                }),
-                vec![],
-            )],
-            ..healthy()
-        };
-        let c = find(&evaluate(&skip), "agent.cursor.wired").clone();
-        assert_eq!(c.status, Some(Status::Fail));
-        assert!(c.detail.contains("not written by Roost"), "{}", c.detail);
-
-        // A modified-Roost-entry warning downgrades an otherwise-current
-        // wiring from ok to warn, and the warning text is readable.
-        let modified = Inputs {
-            agent_status: vec![make_agent_status(
-                Agent::Cursor,
-                true,
-                true,
-                Some(roost_agent_install::INTEGRATION_VERSION),
-                true,
-                None,
-                vec![roost_agent_install::Warning::ModifiedRoostEntry {
-                    path: PathBuf::from("/home/u/.claude/settings.json"),
-                    event: "Stop".into(),
-                }],
-            )],
-            ..healthy()
-        };
-        let c = find(&evaluate(&modified), "agent.cursor.wired").clone();
-        assert_eq!(c.status, Some(Status::Warn), "{}", c.detail);
+        let retired = find(
+            &evaluate(&row(false, Some(backed_up.clone()))),
+            "agent.cursor.wired",
+        )
+        .clone();
+        assert_eq!(retired.status, Some(Status::Ok), "{}", retired.detail);
         assert!(
-            c.detail.contains(&format!(
-                "wired@v{}",
-                roost_agent_install::INTEGRATION_VERSION
-            )),
+            retired.detail.contains("old entries retired"),
             "{}",
-            c.detail
+            retired.detail
         );
-        assert!(c.detail.contains("modified Roost entry"), "{}", c.detail);
+
+        // A leftover the record still names, its entries since removed by
+        // hand, is clean: the warning follows the file, not the record.
+        let stale = roost_agent_install::retire::Retired {
+            leftovers: vec![roost_agent_install::retire::Leftover {
+                file: "/home/u/.cursor/hooks.json".into(),
+                event: Some("stop".into()),
+                reason: roost_agent_install::retire::LeftoverReason::Annotated,
+            }],
+            ..backed_up.clone()
+        };
+        let gone = find(&evaluate(&row(false, Some(stale))), "agent.cursor.wired").clone();
+        assert_eq!(gone.status, Some(Status::Ok), "{}", gone.detail);
+
+        let unreadable = Inputs {
+            agent_status: vec![AgentInstallStatus {
+                on: false,
+                ..make_agent_status(
+                    Agent::Cursor,
+                    true,
+                    false,
+                    None,
+                    false,
+                    Some(roost_agent_install::SkipReason::Unparseable {
+                        path: PathBuf::from("/home/u/.cursor/hooks.json"),
+                        detail: "expected value".into(),
+                    }),
+                    vec![],
+                )
+            }],
+            ..healthy()
+        };
+        let c = find(&evaluate(&unreadable), "agent.cursor.wired").clone();
+        assert_eq!(c.status, Some(Status::Warn), "{}", c.detail);
+        assert!(c.detail.contains("could not read"), "{}", c.detail);
+
+        let left = find(&evaluate(&row(true, None)), "agent.cursor.wired").clone();
+        assert_eq!(left.status, Some(Status::Warn), "{}", left.detail);
+        assert!(left.detail.contains("folder trust"), "{}", left.detail);
+        assert!(
+            left.detail.contains("roostctl agent uninstall cursor"),
+            "{}",
+            left.detail
+        );
     }
 
     /// An agent connected without a file: doctor names its delivery,
@@ -8307,36 +8180,6 @@ mod tests {
             grok_off.detail.contains("still reports over OSC 7501"),
             "{}",
             grok_off.detail
-        );
-    }
-
-    /// Cursor is opt-in and off by default: an unwired Cursor that is
-    /// switched off is the user's choice, not something to fix.
-    #[test]
-    fn a_switched_off_cursor_is_not_a_warning() {
-        let inputs = |on| Inputs {
-            agent_status: vec![AgentInstallStatus {
-                on,
-                ..make_agent_status(Agent::Cursor, true, false, None, false, None, vec![])
-            }],
-            ..healthy()
-        };
-        let off = find(&evaluate(&inputs(false)), "agent.cursor.wired").clone();
-        assert_eq!(off.status, Some(Status::Skipped));
-        assert!(off.detail.contains("opt-in"), "{}", off.detail);
-        assert!(
-            off.detail.contains("`roostctl agent install cursor`"),
-            "{}",
-            off.detail
-        );
-        assert!(!off.detail.contains("agent-hooks"), "{}", off.detail);
-
-        let on = find(&evaluate(&inputs(true)), "agent.cursor.wired").clone();
-        assert_eq!(on.status, Some(Status::Warn));
-        assert!(
-            on.detail.contains("`roostctl agent ensure`"),
-            "{}",
-            on.detail
         );
     }
 
