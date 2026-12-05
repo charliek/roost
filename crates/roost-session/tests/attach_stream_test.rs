@@ -622,6 +622,7 @@ fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 struct DecodedGrid {
     rows: Vec<RenderedRow>,
     cursor: Option<CursorInfo>,
+    bracketed_paste: bool,
 }
 
 fn walk_decoded(terminal: &Terminal, cols: u16) -> DecodedGrid {
@@ -641,6 +642,7 @@ fn walk_decoded(terminal: &Terminal, cols: u16) -> DecodedGrid {
     DecodedGrid {
         rows: rows.into_iter().map(|(_, row)| row).collect(),
         cursor,
+        bracketed_paste: terminal.mode_get(2004),
     }
 }
 
@@ -665,6 +667,7 @@ impl DecodedGrid {
             // on the server dump it is compared against.
             scrollback_rows: 0,
             scrollback_text: Vec::new(),
+            bracketed_paste: self.bracketed_paste,
         }
     }
 

@@ -341,6 +341,15 @@ def test_prompt_refuses_a_tab_waiting_on_a_person_unless_forced(lane):
     lane.received(tab, b"hello\r")
 
 
+def test_dump_reports_the_tabs_bracketed_paste_mode(lane):
+    tab = lane.quiet_tab()
+    assert lane.client.dump(tab)["bracketed_paste"] is False
+    lane.fed(tab, b"\x1b[?2004h")
+    assert lane.client.dump(tab)["bracketed_paste"] is True
+    lane.fed(tab, b"\x1b[?2004l")
+    assert lane.client.dump(tab)["bracketed_paste"] is False
+
+
 def test_prompt_file_delivers_a_multi_line_prompt(lane):
     tab = lane.input_tab()
     lane.client.tab_capture_pty_input(tab, drain=True)

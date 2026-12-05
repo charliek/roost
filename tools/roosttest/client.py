@@ -325,7 +325,8 @@ class Roost:
 
     def dump(self, tab_id: int, scrollback: int = 0) -> dict:
         """Terminal viewport as text: {cols, rows, cursor?, rows_text},
-        plus `scrollback_rows` and — when `scrollback` asks for any —
+        plus `scrollback_rows`, `bracketed_paste` (whether the tab's
+        program has DECSET 2004 on) and — when `scrollback` asks for any —
         `scrollback_text`, the history immediately above `rows_text[0]`.
 
         The key is omitted at 0 so an unset request is byte-identical to

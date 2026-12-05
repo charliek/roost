@@ -999,7 +999,7 @@ Response:
 ```json
 {"cols": 120, "rows": 30,
  "cursor": {"row": 1, "col": 14, "visible": true},
- "scrollback_rows": 812,
+ "scrollback_rows": 812, "bracketed_paste": false,
  "scrollback_text": ["…", "make: nothing to be done", "/tmp $ echo hi"],
  "rows_text": ["/tmp $ echo hi", "hi", "/tmp $", ""]}
 ```
@@ -1007,7 +1007,9 @@ Response:
 `rows_text` has one entry per visible row, trailing blanks trimmed (a
 blank cell renders as a space so columns line up). `cursor` is omitted
 when the cursor is off-viewport. Response is permissive, so per-cell
-color fields can be added forward-compatibly. CLI:
+color fields can be added forward-compatibly. `bracketed_paste` is `true`
+while the tab's program has bracketed paste (DECSET 2004) on; a server
+that predates it omits the key, which a client reads as `false`. CLI:
 `roostctl tab dump --tab N` (plain rows) / `--json` (full result).
 
 **Scrollback (plan 053, #421).** `scrollback` is an optional row count,

@@ -84,6 +84,8 @@ pub struct DumpData {
     /// row immediately above `rows_text[0]`.
     pub scrollback_rows: u32,
     pub scrollback_text: Vec<String>,
+    /// DECSET 2004 in the tab's terminal.
+    pub bracketed_paste: bool,
 }
 
 /// Why a UI-served `tab.dump` produced no [`DumpData`].
@@ -3822,6 +3824,7 @@ async fn dispatch(
                 rows_text: data.rows_text,
                 scrollback_rows: data.scrollback_rows,
                 scrollback_text: data.scrollback_text,
+                bracketed_paste: data.bracketed_paste,
             })
         }
         ops::PROJECT_CREATE => {

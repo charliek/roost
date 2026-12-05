@@ -1878,6 +1878,7 @@ impl TabTask {
             rows_text: grid.into_iter().map(|row| row.text).collect(),
             scrollback_rows,
             scrollback_text,
+            bracketed_paste: self.vt.terminal.mode_get(2004),
         })
     }
 

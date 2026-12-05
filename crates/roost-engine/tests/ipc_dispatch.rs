@@ -1383,6 +1383,7 @@ async fn tab_dump_clamps_the_scrollback_ask_and_returns_what_the_ui_read() {
                     rows_text: vec!["viewport".into(), String::new()],
                     scrollback_rows: 7,
                     scrollback_text: (0..scrollback).map(|i| format!("history-{i}")).collect(),
+                    bracketed_paste: false,
                 }));
             }
         }

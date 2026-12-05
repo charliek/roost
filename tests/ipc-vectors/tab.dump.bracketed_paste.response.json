@@ -1,0 +1,16 @@
+{
+  "id": "14",
+  "ok": true,
+  "result": {
+    "cols": 80,
+    "rows": 24,
+    "cursor": {
+      "row": 2,
+      "col": 0,
+      "visible": true
+    },
+    "rows_text": [">", ""],
+    "scrollback_rows": 0,
+    "bracketed_paste": true
+  }
+}

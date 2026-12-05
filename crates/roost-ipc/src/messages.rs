@@ -607,6 +607,12 @@ pub struct TabDumpResult {
     /// bottom, its final entry the row immediately above `rows_text[0]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scrollback_text: Vec<String>,
+    /// DECSET 2004 is set: the program in the tab asked for pasted text
+    /// to arrive between `ESC[200~` and `ESC[201~`.
+    ///
+    /// `default` so a result from a server that predates it reads as off.
+    #[serde(default)]
+    pub bracketed_paste: bool,
 }
 
 // ============================================================================
@@ -6136,6 +6142,7 @@ mod tests {
             rows_text: vec!["/tmp $ echo hi".into(), "hi".into()],
             scrollback_rows: 2,
             scrollback_text: vec!["older".into(), "lines".into()],
+            bracketed_paste: true,
         };
         round_trip(&with_cursor);
 
@@ -6147,6 +6154,7 @@ mod tests {
             rows_text: vec![],
             scrollback_rows: 0,
             scrollback_text: vec![],
+            bracketed_paste: false,
         };
         let json = serde_json::to_string(&no_cursor).unwrap();
         assert!(
