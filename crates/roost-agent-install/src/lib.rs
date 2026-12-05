@@ -88,6 +88,7 @@ pub mod home;
 pub mod json;
 pub mod plan;
 pub mod retire;
+pub mod skill_files;
 pub mod state;
 pub mod tab_env;
 pub mod write;

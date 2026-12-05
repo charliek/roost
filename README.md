@@ -43,12 +43,23 @@ Coming from `Roost-Iced.app`? See
 
 Roost ships a skill that teaches your coding agent to drive a running Roost
 through `roostctl`: open a project tab running a command, send input, read a
-tab's screen, wait on its state, watch events, and notify you. Install Roost
-(above) first, since the skill drives it; `roostctl skill` prints the same
-skill.
+tab's screen, wait on its state, watch events, and notify you. It also has
+the procedure for one agent running several others in tabs and coordinating
+them ([Coordinating Agents](docs/guides/coordinating-agents.md)). Install Roost
+(above) first, since the skill drives it; then one command installs the skill
+for Codex, Cursor, Antigravity, craze and Claude Code alike, and
+`roostctl skill show` prints it. It needs `roostctl` on your `PATH`; on a
+Mac, `/Applications/Roost.app/Contents/Resources/bin/roostctl cli install`
+puts it there.
+The Claude Code link is made only where Claude Code's own directory
+(`~/.claude`) already exists; `--claude` makes it regardless:
 
-The general route ([`skills`](https://skills.sh)) installs into Claude Code,
-GitHub Copilot, OpenCode, and other agents:
+```bash
+roostctl skill install    # run it again after upgrading Roost
+```
+
+The [`skills`](https://skills.sh) route installs the repository's copy instead,
+into Claude Code, GitHub Copilot, OpenCode, and other agents:
 
 ```bash
 npx skills add charliek/roost

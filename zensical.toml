@@ -45,6 +45,7 @@ nav = [
     { "Extending Roost" = "guides/extending.md" },
     { "Automation" = "guides/automation.md" },
     { "Agent Skill" = "guides/agent-skill.md" },
+    { "Coordinating Agents" = "guides/coordinating-agents.md" },
     { "Host Sessions" = "guides/host-sessions.md" },
   ] },
   { "Reference" = [

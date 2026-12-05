@@ -1411,6 +1411,48 @@ agent's own config files, once the user said yes.
 to `claude` under the plugin policy; Claude's `--settings` and `--file`
 fallbacks; keeping Codex's hooks for the tool name.
 
+### DL-37: coordinating agents is supported through the op set and the skill (2026-12-04)
+
+Status (2026-12-04): **Current.** Built in plan 092. Not yet released.
+
+Decided by Charlie on 2026-12-04, after a two-day run in which one
+Claude Code session coordinated several agent tabs through `roostctl`
+and the skill's recipes for it turned out to be wrong in ways the run
+exposed (an `events` pipeline that woke one event late, notifications
+used as messages and lost).
+
+- **Supported, and first-class.** One agent opening tabs for other
+  agents, waiting on them and answering them is a use Roost documents,
+  tests and keeps working: a guide, a reference file in the skill whose
+  commands were run as written, and a functional test module.
+- **Through the op set and the skill, nothing else.** What the use
+  needed was verbs: `wait` over several tabs, `open --shell`, a
+  `tab prompt` that will not type into a dialog and reads a file. They
+  are CLI work on the existing ops and events; the wire did not change.
+- **Roost does not become an orchestrator.** No scheduler, no worker
+  registry, no record of which tab opened which, no retries, no agent
+  framework. The coordinating agent holds that state, and its commands
+  are ones a person can read and run.
+- **The protocol is files plus tab state.** A worker's report file is
+  the record; a tab's state only says when to look; the coordinator
+  answers by prompting the tab. Notifications stay what they are, a
+  signal for a person, with no replay.
+- **The skill installs by the shared `cli-skills` convention.**
+  `roostctl skill install` writes `~/.agents/skills/roost/` and links
+  Claude Code's skills directory to it, so every harness reads one
+  copy. This sits beside DL-36 without contradicting it: Roost still
+  writes nothing into an agent's configuration by default, and
+  `skill install` writes only when a person runs it. Bare
+  `roostctl skill` now prints help, where up to 0.1.0 it printed the
+  skill; `roostctl skill show` prints it.
+
+**Rejected:** a tab-to-tab inbox op with replay (worth revisiting if the
+report-file protocol proves too slow, since a worker with background
+work is only seen at the coordinator's next timeout); a worker registry
+or an `opened_by` field on tabs; filters and a first-match flag on
+`events` (#505) as the wake-up, since `wait` already has the snapshot
+and the fence that make a wake-up safe to rely on.
+
 ## Direction {: #direction-under-evaluation }
 
 **Status: resolved to branch (a) by

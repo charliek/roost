@@ -9,18 +9,34 @@
 //! in a gap between them. That ordering is the whole verb; everything
 //! else here is `wait`'s machinery reused.
 
+use std::io::Read;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-use roost_ipc::messages::{ops, TabState, TabWriteParams};
+use roost_ipc::agent::AgentLifecycle;
+use roost_ipc::messages::{ops, TabListResult, TabState, TabWriteParams};
 use roost_ipc::IpcClient;
 
 use crate::error::CliError;
 use crate::events;
 use crate::millis;
-use crate::wait::{self, Bound, Following, Waiting, Want};
+use crate::wait::{self, Bound, Following, Report, Waiting, Want};
 use crate::UiSocket;
+
+/// How long the Enter waits after the text. An app that reads the text and
+/// the Enter in one read takes them as one paste, and an Enter inside a
+/// paste is not a submit; nothing on the wire says when the app has read
+/// the text, so the Enter, a write of its own, follows a typing-speed beat
+/// later. `--timeout` is checked once before the text write and next at the
+/// gate: from the text write to the Enter, both writes and this pause run
+/// under the per-call ceiling alone, because a deadline that cut in between
+/// would leave the text unsubmitted in the box.
+const ENTER_PAUSE: Duration = Duration::from_millis(200);
+
+/// The most `--file` reads. A prompt is typed into a terminal, so a
+/// larger one is more likely a wrong path than a brief.
+const FILE_LIMIT: usize = 256 * 1024;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -29,8 +45,20 @@ pub(crate) struct Args {
     #[arg(long)]
     pub tab: Option<String>,
     /// The prompt to submit. Written as-is; Enter follows as a second
-    /// write.
-    pub text: String,
+    /// write. Exactly one of this and `--file`.
+    #[arg(required_unless_present = "file", conflicts_with = "file")]
+    pub text: Option<String>,
+    /// Read the prompt from this file, or from stdin for `-` (to its
+    /// EOF): UTF-8, at most 256 KiB, CRLF read as LF and one trailing
+    /// newline dropped. Read before the `--timeout` clock starts.
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<std::path::PathBuf>,
+    /// Write even when the tab is waiting on a person (a permission,
+    /// trust or question block) or at a password prompt. `waiting` stays
+    /// until something reports otherwise, so a tab can read it with no
+    /// dialog on screen; `tab dump` shows which.
+    #[arg(long)]
+    pub force: bool,
     /// How long the tab has to reach `running` after the prompt before
     /// the verb gives up with exit 4 `stalled`. Never outlasts whatever
     /// `--timeout` has left.
@@ -126,16 +154,17 @@ pub(crate) async fn run(
     if json {
         crate::print_json(&done.json())?;
     } else {
-        println!("{}", done.line());
+        outln!("{}", done.line());
     }
     Ok(0)
 }
 
 async fn submit(ui: &mut UiSocket<'_>, args: Args, tab_id: i64) -> Result<Done, CliError> {
     // Every refusal this verb can answer without a socket comes first,
-    // and the bound is decided before the first dial (plan 067 §3.3).
+    // and the bound is decided before the first dial (plan 067 §3.3) but
+    // after the prompt is read: `--timeout` is the turn's budget, not a
+    // slow `--file -` producer's.
     let deadline = budget(args.timeout, args.no_timeout)?;
-    let bound = Bound::new(deadline.unwrap_or(0.0), deadline.is_none())?;
     let gate_span = gate_span(args.activity_timeout)?;
     let settled_want = Want {
         states: until(&args.until)?,
@@ -145,12 +174,22 @@ async fn submit(ui: &mut UiSocket<'_>, args: Args, tab_id: i64) -> Result<Done, 
         states: vec![TabState::Running],
         ..Want::default()
     };
+    let text = match (args.text, &args.file) {
+        (Some(text), None) => text,
+        (None, Some(path)) => from_file(path)?,
+        _ => {
+            return Err(CliError::Usage(
+                "tab prompt takes exactly one of a <text> argument and --file".into(),
+            ))
+        }
+    };
+    let bound = Bound::new(deadline.unwrap_or(0.0), deadline.is_none())?;
     // What a timeout names. Never `0`, which `Waiting` reads as
     // `--timeout 0`'s check-once; `budget` refuses that, and under
     // `--no-timeout` there is no deadline to print.
     let named = deadline.unwrap_or(args.activity_timeout);
     let settled = Waiting {
-        tab_id,
+        tabs: vec![tab_id],
         want: &settled_want,
         bound,
         timeout: named,
@@ -160,6 +199,11 @@ async fn submit(ui: &mut UiSocket<'_>, args: Args, tab_id: i64) -> Result<Done, 
     let identify = wait::identify(ui, bound, |op| settled.cut(op)).await?;
     let (source, legs) = settled.subscribe(ui, identify).await?;
     let mut legs = *legs;
+    if !args.force {
+        if let Some(tabs) = &legs.tabs {
+            refuse_blocked(tabs, tab_id)?;
+        }
+    }
     // A turn already under way has no start left for the gate to catch.
     // The writes still go through: queueing a prompt behind the one
     // running is the agent's business, not this verb's.
@@ -169,11 +213,11 @@ async fn submit(ui: &mut UiSocket<'_>, args: Args, tab_id: i64) -> Result<Done, 
         .and_then(|tabs| wait::state_in(tabs, tab_id))
         == Some(TabState::Running);
 
+    settled.check_deadline(None)?;
     let conn = &mut legs.conn;
-    write(&settled, conn, args.text.into_bytes()).await?;
-    // Enter as its own write, so an input box that reads one write as a
-    // paste does not swallow it into the text.
-    write(&settled, conn, b"\r".to_vec()).await?;
+    write(conn, tab_id, text.into_bytes()).await?;
+    tokio::time::sleep(ENTER_PAUSE).await;
+    write(conn, tab_id, b"\r".to_vec()).await?;
     let sent = Instant::now();
 
     let (started_after, following) = if already_running {
@@ -231,7 +275,7 @@ impl<'a> Gate<'a> {
                 bound: Bound::Deadline(global.unwrap_or(activity)),
                 // A timeout names the deadline that produced it.
                 timeout: global.map_or(span.as_secs_f64(), |_| settled.timeout),
-                tab_id: settled.tab_id,
+                tabs: settled.tabs.clone(),
                 interval: settled.interval,
             },
             on_activity: global.is_none(),
@@ -298,14 +342,82 @@ fn until(states: &[String]) -> Result<Vec<TabState>, CliError> {
         .collect()
 }
 
-async fn write(waiting: &Waiting<'_>, conn: &mut IpcClient, data: Vec<u8>) -> Result<(), CliError> {
-    let params = TabWriteParams {
-        tab_id: waiting.tab_id,
-        data,
+/// `--file`'s prompt: the file at `path`, or stdin for `-`. Read before
+/// anything is dialled, so a bad file writes nothing.
+fn from_file(path: &std::path::Path) -> Result<String, CliError> {
+    if path.as_os_str() == "-" {
+        return read_prompt(std::io::stdin().lock(), "stdin");
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|error| CliError::Usage(format!("--file {}: {error}", path.display())))?;
+    read_prompt(file, &path.display().to_string())
+}
+
+/// A prompt read whole from `reader` (`from` names it in a refusal): at
+/// most [`FILE_LIMIT`] bytes of UTF-8, CRLF read as LF, one trailing
+/// newline dropped, and something left after that.
+fn read_prompt(reader: impl Read, from: &str) -> Result<String, CliError> {
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(FILE_LIMIT).map_or(u64::MAX, |limit| limit + 1);
+    reader
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| CliError::Usage(format!("--file {from}: {error}")))?;
+    if bytes.len() > FILE_LIMIT {
+        return Err(CliError::Usage(format!(
+            "--file {from} is larger than {} KiB; a prompt that long is more likely the wrong \
+             file",
+            FILE_LIMIT / 1024
+        )));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| CliError::Usage(format!("--file {from} is not UTF-8 text")))?;
+    let text = text.replace("\r\n", "\n");
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    if text.is_empty() {
+        return Err(CliError::Usage(format!(
+            "--file {from} holds an empty prompt"
+        )));
+    }
+    Ok(text.to_string())
+}
+
+/// `blocked` when the snapshot shows tab `tab_id` waiting on a person — a
+/// permission, trust or question block — or at a password prompt, where
+/// the prompt's Enter would answer whatever is on screen. A failed turn is
+/// not refused: prompting it is how a turn is retried.
+///
+/// Best-effort: this reads the snapshot taken before the first write, so
+/// a dialog that appears after it is not caught. Closing that race needs a
+/// conditional write on the server.
+fn refuse_blocked(tabs: &TabListResult, tab_id: i64) -> Result<(), CliError> {
+    let Some(tab) = wait::tab_in(tabs, tab_id) else {
+        return Ok(());
     };
-    let call = conn.call::<_, serde_json::Value>(ops::TAB_WRITE, params);
-    waiting.call(ops::TAB_WRITE, call).await?;
+    if tab.password_input {
+        return Err(CliError::Blocked(format!(
+            "tab {tab_id} is at a password prompt; pass --force to write anyway"
+        )));
+    }
+    let report = Report::of_tab(tab);
+    if report.lifecycle == Some(AgentLifecycle::Waiting) {
+        let what = report.what().unwrap_or_else(|| "waiting for input".into());
+        return Err(CliError::Blocked(format!(
+            "tab {tab_id} is waiting on: {what}; answer it (tab dump shows it) or pass --force"
+        )));
+    }
     Ok(())
+}
+
+/// One of the two writes, under the per-call ceiling alone (see
+/// [`ENTER_PAUSE`]).
+async fn write(conn: &mut IpcClient, tab_id: i64, data: Vec<u8>) -> Result<(), CliError> {
+    let params = TabWriteParams { tab_id, data };
+    let call = conn.call::<_, serde_json::Value>(ops::TAB_WRITE, params);
+    match Bound::Ceiling.within(call).await {
+        Some(written) => written.map(|_| ()).map_err(Into::into),
+        None => Err(wait::unanswered(ops::TAB_WRITE)),
+    }
 }
 
 #[cfg(test)]
@@ -425,6 +537,39 @@ mod tests {
             ],
             "the text then the Enter, both on the connection the snapshot came on"
         );
+    }
+
+    #[tokio::test]
+    async fn the_enter_follows_the_text_a_pause_later() {
+        let fake = quiet("prompt-enter-pause");
+        runs_then(&fake, "idle");
+        assert!(done(&fake, &["--timeout", "5", TEXT]).await.is_ok());
+        let at = fake.with(|world| world.written_at.clone());
+        assert_eq!(at.len(), 2);
+        assert!(at[1] - at[0] >= ENTER_PAUSE, "{:?}", at[1] - at[0]);
+    }
+
+    #[tokio::test]
+    async fn a_text_write_answered_after_the_deadline_still_gets_its_enter() {
+        let fake = quiet("prompt-late-text");
+        fake.on("tab.write", 1, Phase::Before, |world| {
+            world.instead = Some(Instead::Late(Duration::from_millis(600)));
+        });
+        let error = bounded(done(
+            &fake,
+            &["--timeout", "0.3", "--activity-timeout", "30", TEXT],
+        ))
+        .await
+        .expect_err("the deadline passed during the text write");
+        assert_eq!(refused(&error), (4, "timeout"), "{error:?}");
+        let wrote: Vec<Vec<u8>> = fake.with(|world| {
+            world
+                .writes
+                .iter()
+                .map(|(_, _, data)| data.clone())
+                .collect()
+        });
+        assert_eq!(wrote, [TEXT.as_bytes().to_vec(), b"\r".to_vec()]);
     }
 
     #[tokio::test]
@@ -742,5 +887,246 @@ mod tests {
             skipped.line(),
             "prompted: tab 7 was already running, needs_input after 3400ms"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // A tab waiting on a person
+    // ------------------------------------------------------------------
+
+    /// Tab 7 with these fields in its snapshot, and a turn that starts and
+    /// settles if the prompt goes in.
+    fn reporting(tag: &str, fields: serde_json::Value) -> Fake {
+        let fake = quiet(tag);
+        fake.with(|world| {
+            world.tabs.insert(TAB, "needs_input");
+            world.tab_fields.insert(TAB, fields);
+        });
+        runs_then(&fake, "idle");
+        fake
+    }
+
+    fn trust_dialog() -> serde_json::Value {
+        json!({
+            "agent_lifecycle": "waiting",
+            "ownership": { "source": "antigravity", "detail": "Bash" },
+            "program_status": {
+                "effective_lifecycle": "waiting", "decided_by": "records", "children": 0,
+                "record": {
+                    "state": "blocked", "kind": "permission", "msg": "Trust this folder?",
+                    "updated_at": 1,
+                },
+            },
+        })
+    }
+
+    async fn blocked(fake: &Fake) -> String {
+        let error = done(fake, &["--timeout", "5", TEXT])
+            .await
+            .expect_err("the tab is waiting on a person");
+        assert_eq!(refused(&error), (1, "blocked"), "{error:?}");
+        assert!(
+            fake.with(|world| world.writes.is_empty()),
+            "nothing is written"
+        );
+        error.message().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_tab_waiting_on_a_person_is_refused_and_written_nothing() {
+        let message = blocked(&reporting("prompt-blocked", trust_dialog())).await;
+        assert!(
+            message.starts_with("tab 7 is waiting on: permission: Trust this folder?"),
+            "{message}"
+        );
+
+        let hooks = json!({
+            "agent_lifecycle": "waiting",
+            "ownership": { "source": "claude", "detail": "Bash" },
+        });
+        let message = blocked(&reporting("prompt-blocked-detail", hooks)).await;
+        assert!(
+            message.starts_with("tab 7 is waiting on: Bash"),
+            "{message}"
+        );
+
+        let split = json!({
+            "agent_lifecycle": "waiting",
+            "ownership": { "source": "claude", "detail": "Approve\nthis" },
+        });
+        let message = blocked(&reporting("prompt-blocked-split", split)).await;
+        assert!(
+            message.starts_with("tab 7 is waiting on: Approve this;"),
+            "{message}"
+        );
+
+        let bare = json!({ "agent_lifecycle": "waiting", "ownership": { "source": "claude" } });
+        let message = blocked(&reporting("prompt-blocked-bare", bare)).await;
+        assert!(
+            message.starts_with("tab 7 is waiting on: waiting for input"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tab_at_a_password_prompt_is_refused_and_written_nothing() {
+        let fake = reporting("prompt-password", json!({ "password_input": true }));
+        let message = blocked(&fake).await;
+        assert!(message.contains("password prompt"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_is_prompted() {
+        let failed = json!({ "agent_lifecycle": "failed", "ownership": { "source": "claude" } });
+        let fake = reporting("prompt-failed", failed);
+        let done = done(&fake, &["--timeout", "5", TEXT])
+            .await
+            .expect("a failed turn takes a prompt");
+        assert_eq!(done.state, TabState::Idle);
+        assert_eq!(fake.with(|world| world.writes.len()), 2);
+    }
+
+    #[tokio::test]
+    async fn force_writes_to_a_tab_waiting_on_a_person() {
+        for (tag, fields) in [
+            ("prompt-force", trust_dialog()),
+            ("prompt-force-password", json!({ "password_input": true })),
+        ] {
+            let fake = reporting(tag, fields);
+            let done = done(&fake, &["--timeout", "5", "--force", TEXT])
+                .await
+                .expect("--force writes anyway");
+            assert_eq!(done.state, TabState::Idle);
+            assert_eq!(fake.with(|world| world.writes.len()), 2, "{tag}");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // `--file`
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn file_writes_its_text_as_the_prompt() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("brief.md");
+        std::fs::write(&path, "line one\r\nline two\n\nline four\n").expect("write the brief");
+        let fake = quiet("prompt-file");
+        runs_then(&fake, "idle");
+        let path = path.display().to_string();
+        assert!(done(&fake, &["--timeout", "5", "--file", &path])
+            .await
+            .is_ok());
+        let written: Vec<Vec<u8>> = fake.with(|world| {
+            world
+                .writes
+                .iter()
+                .map(|(_, _, data)| data.clone())
+                .collect()
+        });
+        assert_eq!(
+            written,
+            [b"line one\nline two\n\nline four".to_vec(), b"\r".to_vec()]
+        );
+    }
+
+    /// A `--file` whose writer takes longer than `--timeout` to open it.
+    #[tokio::test]
+    async fn the_timeout_starts_once_the_file_is_read() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let fifo = dir.path().join("brief");
+        let made = {
+            let _env = crate::TEST_ENV.lock().await;
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo")
+        };
+        assert!(made.success(), "mkfifo {}", fifo.display());
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                std::fs::write(&fifo, "late brief\n").expect("write the fifo");
+            })
+        };
+        let fake = quiet("prompt-file-late");
+        runs_then(&fake, "idle");
+        let path = fifo.display().to_string();
+        let done = done(&fake, &["--timeout", "1", "--file", &path]).await;
+        // Before the join: a run that never opened the FIFO leaves the
+        // writer blocked in its own open.
+        assert!(done.is_ok(), "{done:?}");
+        writer.join().expect("the writer");
+        assert_eq!(
+            fake.with(|world| world.writes[0].2.clone()),
+            b"late brief".to_vec()
+        );
+    }
+
+    #[test]
+    fn a_prompt_read_from_a_file_drops_crs_before_lfs_and_one_trailing_newline() {
+        let read = |bytes: &[u8]| read_prompt(bytes, "f");
+        assert_eq!(read(b"a\r\nb\r\n"), Ok("a\nb".into()));
+        assert_eq!(read(b"a\n\n"), Ok("a\n".into()));
+        assert_eq!(read(b"a\rb"), Ok("a\rb".into()), "a lone CR is kept");
+        assert_eq!(read(b"no newline"), Ok("no newline".into()));
+        let largest = vec![b'x'; FILE_LIMIT];
+        assert_eq!(read(&largest).map(|text| text.len()), Ok(FILE_LIMIT));
+    }
+
+    #[test]
+    fn an_empty_oversized_or_binary_file_is_usage() {
+        let too_big = vec![b'x'; FILE_LIMIT + 1];
+        for (bytes, says) in [
+            (&b""[..], "empty prompt"),
+            (b"\n", "empty prompt"),
+            (b"\r\n", "empty prompt"),
+            (&too_big, "larger than 256 KiB"),
+            (b"\xff\xfe", "not UTF-8"),
+        ] {
+            let error = read_prompt(bytes, "f").expect_err(says);
+            assert_eq!(refused(&error), (2, "usage"), "{error:?}");
+            assert!(error.message().contains(says), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_file_is_usage_before_anything_is_dialled() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let empty = dir.path().join("empty.md");
+        std::fs::write(&empty, "\n").expect("write it");
+        let missing = dir.path().join("missing.md");
+        let fake = quiet("prompt-file-usage");
+        for path in [&empty, &missing] {
+            let path = path.display().to_string();
+            let argv = ["--tab", "7", "--timeout", "5", "--file", &path];
+            let error = exit(&fake, &argv, None).await.expect_err(&path);
+            assert_eq!(refused(&error), (2, "usage"), "{path}: {error:?}");
+        }
+        assert!(fake.with(|world| world.log.is_empty()));
+    }
+
+    #[test]
+    fn exactly_one_of_text_and_file_is_given() {
+        for argv in [
+            &["roostctl", "tab", "prompt", "--timeout", "5"][..],
+            &[
+                "roostctl",
+                "tab",
+                "prompt",
+                "--timeout",
+                "5",
+                "--file",
+                "f",
+                "hi",
+            ],
+        ] {
+            let error = <crate::Args as clap::Parser>::try_parse_from(argv)
+                .expect_err(&format!("{argv:?}"));
+            assert_eq!(
+                CliError::from_clap(&error).code(),
+                "usage",
+                "{argv:?}: {error}"
+            );
+        }
     }
 }

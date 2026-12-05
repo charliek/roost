@@ -1,0 +1,6 @@
+# Here and not at the workspace root: only `roostctl` writes its results
+# through `stdout::outln!`, and the other crates print as they please.
+disallowed-macros = [
+    { path = "std::println", reason = "use `outln!`: a closed pipe must not panic (#733)" },
+    { path = "std::print", reason = "use `stdout::write`: a closed pipe must not panic (#733)" },
+]

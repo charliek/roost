@@ -133,7 +133,20 @@ roostctl wait --tab "$ROOST_TAB_ID" --text 'BUILD OK' --timeout 60
 ```
 
 `--state`, `--text`, and `--gone` are the three conditions (at least
-one required; all given must hold). See [`cli.md#wait`](../reference/cli.md#wait)
+one required). `--state` and `--text` must both hold when both are
+given; `--gone` with `--state` means "a listed state, or closed".
+
+`--tab` and `--state` repeat, and `--tab` takes a comma list. A wait
+over several tabs ends at the first tab in one of the states and names
+it, which is how to block until the first of several agents stops:
+
+```bash roost-recipe
+roostctl wait --tab 11,12,13 --state idle --state needs_input --gone --timeout 540 --json
+```
+
+The JSON's `tab_id` is the tab that ended the wait, `reason` says how
+(`state`, `gone` or `text`), and `tabs` lists every watched tab with its
+state and its agent's status. See [`cli.md#wait`](../reference/cli.md#wait)
 for the full condition/flag table, including `--no-timeout` for an
 unbounded wait and `--interval-ms`.
 
@@ -148,6 +161,12 @@ timeout 10 roostctl events --tab "$ROOST_TAB_ID" | jq -c 'select(.event == "noti
 
 See [`cli.md#events`](../reference/cli.md#events) for the envelope
 shape and exit codes.
+
+`events` is for watching. Do not end it at the first match with
+`| head -n 1`: when `head` exits, the programs before it in the
+pipeline only notice the closed pipe at their next write, so the
+pipeline returns at a later event, or at its timeout. To block until
+something happens, use [`wait`](../reference/cli.md#wait).
 
 ### `rpc`
 
@@ -300,6 +319,7 @@ stable part to branch on:
 | 1 | `unsupported` | This server does not serve an op the command needs |
 | 1 | `checks-failed` | `doctor` found a failing check |
 | 1 | `failed` | Something on this machine outside the wire: a file, a binary, an unset `$HOME` |
+| 1 | `blocked` | `tab prompt` wrote nothing: the tab is waiting on a person (a dialog, or a password prompt). `--force` writes anyway |
 | 3 | `not-running` | `session status` found no session running |
 | 4 | `timeout` | `wait`'s or `tab prompt`'s condition did not hold before `--timeout` |
 | 4 | `stalled` | `tab prompt` wrote the prompt and the tab never reached `running` within `--activity-timeout` — CLI-local, no server answers this code |

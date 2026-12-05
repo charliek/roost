@@ -66,9 +66,10 @@ pub fn run(cmd: CliCmd, json: bool) -> Result<i32, CliError> {
         return verdict(&result);
     }
     verdict(&result)?;
-    let mut out = std::io::stdout().lock();
-    write_text(&mut out, &result)
+    let mut text = Vec::new();
+    write_text(&mut text, &result)
         .map_err(|error| CliError::Failed(format!("write the result: {error}")))?;
+    crate::stdout::write(&text);
     Ok(0)
 }
 

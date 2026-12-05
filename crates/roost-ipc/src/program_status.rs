@@ -184,6 +184,7 @@ pub fn app_label(app: &str) -> Option<&'static str> {
         "opencode" => Some("OpenCode"),
         "crush" => Some("Crush"),
         "pi" => Some("Pi"),
+        "antigravity" => Some("Antigravity"),
         _ => None,
     }
 }

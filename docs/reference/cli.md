@@ -46,7 +46,7 @@ roostctl [--socket <PATH>] [--target <mac|linux|iced|session>] [--json] <COMMAND
 | `session start` / `stop` / `status` | Start, stop, or inspect the headless `roost-session` daemon |
 | `cli install` / `repair` / `uninstall` / `status` | Link this `roostctl` onto `PATH` for terminals outside Roost (macOS), or take the link away |
 | `rpc <op> [params]` | Call any IPC op directly by name, bypassing every named verb |
-| `skill` | Print the agent skill (`skills/roost/SKILL.md`), byte for byte as the plugin installs it |
+| `skill show` / `install` | Print the agent skill (`skills/roost/SKILL.md`) or one of its reference files, or install it where agents look (`~/.agents/skills/roost/`) |
 | `schema` | Print the wire's JSON Schema bundle (`docs/reference/api/roost-ipc.schema.json`), byte for byte |
 
 `--socket` overrides `ROOST_SOCKET`; one of the two must resolve to the running UI's socket. A
@@ -118,7 +118,9 @@ stdout:
 | `open` | `{"project", "tab", "created"}` — always, `--json` or not: an agent verb, not a human-typed one; see [`open`](#open) |
 | `rpc` | Not affected by the flag at all — see [`rpc`](#rpc) below |
 | `events` | Not affected either: always one JSON line per event — see [`events`](#events) |
-| `skill` | `{"topic": "roost", "format": "markdown", "content": "…"}` — always the same skill `--json` or not; see [`skill`](#skill) |
+| `skill show` | `{"topic", "format": "markdown", "content"}` — the same file it prints without the flag, `topic` naming it; see [`skill`](#skill) |
+| `skill install` | `{"skill", "version", "scope", "status", "dir", "link"?, "target"?, "files", "note"?}` — see [`skill install`](#skill-install) |
+| bare `skill` | Nothing: it prints help, which has no JSON form, so `skill --json` is a `usage` error naming `skill show --json` |
 | `schema` | Not affected by the flag at all: the printed file already is JSON — see [`schema`](#schema) |
 
 Without `--json`, every command prints what it always has. An error is
@@ -334,6 +336,7 @@ verb that needs no `if` around the `running` wait.
 ```bash
 roostctl tab prompt --tab 3 --timeout 600 'Summarize the failing tests.'
 roostctl tab prompt --tab 3 --no-timeout --until needs_input --json 'Fix it.'
+roostctl tab prompt --tab 3 --until running --timeout 15 --file brief.md
 ```
 
 **The sequence.** No new op — the verb is two `tab.write`s and the
@@ -342,15 +345,27 @@ race between them:
 
 1. Subscribe to the stream and fence it with a `tab.list` snapshot,
    exactly as [`wait`](#wait) does — **before** anything is written.
-2. `tab.write` the text, on the request connection that subscription
-   checked the identity of.
-3. `tab.write` `\r` on that same connection, as a separate write, so an
-   input box that reads one write as a paste does not swallow the Enter
-   into the text.
-4. **The activity gate**: within `--activity-timeout`, or whatever
+2. **The block check**: if that snapshot shows the tab waiting on a
+   person or at a password prompt, exit 1 `blocked` with nothing
+   written (below), unless `--force`.
+3. `tab.write` the text, on the request connection that subscription
+   checked the identity of. `--timeout` is checked once just before
+   this write (passed: exit 4 `timeout`, nothing written); from the text
+   write to the Enter the verb does not stop for `--timeout`, only for a
+   write the server does not answer at all.
+4. `tab.write` `\r` on that same connection, as a separate write, **200 ms
+   after the text**. An app that reads the text and the Enter in one read
+   takes them as one paste, and an Enter inside a paste is not a submit;
+   right after a turn ends an agent can be too busy to read between two
+   back-to-back writes, and nothing on the wire says when it has read the
+   text, so the Enter waits a typing-speed beat. Once the text is written
+   the Enter always follows, even if `--timeout` runs out during the text
+   write or the beat, so the text is never left unsubmitted by the verb
+   itself; the deadline is checked at the next step.
+5. **The activity gate**: within `--activity-timeout`, or whatever
    `--timeout` has left, whichever is sooner, the tab must reach
    `running`. Otherwise exit 4 `stalled`.
-5. **The settled wait**: until the tab's state is one of `--until`.
+6. **The settled wait**: until the tab's state is one of `--until`.
    Then exit 0.
 
 Both writes go on the subscribed connection so the prompt and the wait
@@ -360,7 +375,9 @@ exactly what a `tab send` and a separate `wait --state running` can miss.
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `<text>` | positional | required | The prompt. Written as-is; Enter follows as a second write |
+| `<text>` | positional | — | The prompt. Written as-is; Enter follows as a second write, 200 ms later. Exactly one of this and `--file` (exit 2 otherwise) |
+| `--file` | path, or `-` for stdin | — | Read the prompt from a file. It must be UTF-8 and at most 256 KiB; CRLF is read as LF and one trailing newline is dropped, and what is left must not be empty — each of these is `usage` (exit 2). The prompt is read whole before anything is dialled and before the `--timeout` clock starts, so `--file -` waits for stdin's EOF first. The text then goes to the tab raw, like `<text>`, with no bracketed paste around it: an agent's input box takes its line feeds as new lines of one prompt (Claude Code 2.1.337 and Antigravity CLI 1.5.24 do), and a shell at its prompt would run each line |
+| `--force` | flag | `false` | Write even when the tab is waiting on a person or at a password prompt. Also the answer when a tab reads `waiting` with no dialog on screen (below) |
 | `--tab` | bare id | `$ROOST_TAB_ID` | Target tab; exits 2 with neither ([why](#which-tab-a-command-acts-on)). A host tab (`h<host>.<id>`) is refused |
 | `--activity-timeout` | float | `5.0` | How long the tab has to reach `running` after the prompt. Never outlasts `--timeout` |
 | `--until` | string, repeatable | `idle`, `needs_input` | A state the turn may settle in (`none`/`running`/`needs_input`/`idle`) |
@@ -375,6 +392,26 @@ was fenced has no start left to catch: the writes still go through
 (queueing a prompt behind the one running is the agent's business), the
 gate is skipped, the settled wait begins at once, and
 `started_after_ms` is `null`.
+
+**A tab waiting on a person is refused.** When the snapshot shows the
+tab's effective lifecycle as `waiting` — a permission, trust or question
+block — or its `password_input` flag set, the verb writes nothing and
+exits 1 `blocked`, naming the block: the program-status record's
+`kind: msg`, else the agent's `ownership.detail`, else "waiting for
+input" — `tab 9 is waiting on: permission: Trust this folder?`. The
+prompt's Enter would otherwise answer whatever is on screen, and a trust
+dialog's default is often "yes". A `failed` turn is **not** refused:
+prompting it is how a turn is retried. Answer the dialog with
+[`tab send`](#tab-open-close-send-resize-reorder-dump) after reading
+`tab dump` — a trust or permission dialog is the person's decision unless
+they delegated it — or pass `--force` to write anyway. The check is
+**best-effort**: it reads the snapshot taken before the first write, so a
+dialog that appears after that snapshot is not caught. It can also refuse
+a tab with no dialog on screen: `waiting` stays until something reports
+otherwise, so a tab set by hand with `tab set-state --state needs_input`,
+or an agent without status records whose dialog was dismissed, still
+reads `waiting`. `tab dump` shows which it is, and `--force` is the
+answer when nothing is waiting.
 
 **An agent that dies mid-turn settles in `none`**, not in the default
 `idle` or `needs_input`: once its process is gone, Roost releases it and
@@ -398,9 +435,10 @@ once, and only against the same process. The writes are never repeated.
 | Exit | When |
 |---|---|
 | 0 | The turn settled in one of `--until` |
-| 4 `stalled` | The tab reached no `running` within `--activity-timeout` of the prompt. The text and the Enter *were* written, so the turn may yet start — read the tab with `tab dump` before sending anything again |
+| 4 `stalled` | The tab reached no `running` within `--activity-timeout` of the prompt. The text and the Enter *were* written, so the turn may yet start — read the tab with `tab dump` before sending anything again. If it shows your text still sitting in the agent's input box (the agent took the Enter as part of a paste), send Enter on its own to that tab with `tab send --tab <id> --bytes '\r'` rather than prompting again |
 | 4 `timeout` | `--timeout` ran out, whether in the gate or in the settled wait. `--timeout` always wins over `--activity-timeout` and keeps its own code |
-| 2 `usage` | No `--tab` and no `ROOST_TAB_ID` (checked first, before the budget), a host `--tab`, a missing or non-positive `--timeout` with no `--no-timeout`, or a non-positive `--activity-timeout` |
+| 1 `blocked` | The tab is waiting on a person or at a password prompt; nothing was written. Pass `--force` to write anyway |
+| 2 `usage` | No `--tab` and no `ROOST_TAB_ID` (checked first, before the budget), a host `--tab`, a missing or non-positive `--timeout` with no `--no-timeout`, a non-positive `--activity-timeout`, both or neither of `<text>` and `--file`, or a `--file` that cannot be read, is not UTF-8, is over 256 KiB or holds an empty prompt |
 | 1 `unsupported` | This server serves no event stream |
 | 1 *the server's own* | Either `tab.write` was refused — `not-found` for a tab with no live PTY, say — passed through verbatim |
 | 1 `connection` | The stream was lost twice, the Roost serving the tab changed, or a call went unanswered for 30 s under `--no-timeout` |
@@ -424,6 +462,7 @@ Tab lifecycle and I/O for automation. `tab close`, `tab send` and `tab resize` a
 roostctl tab open --project-id 1 --cwd ~/projects/roost
 roostctl tab open --project-id 1 -- htop                       # run a command in the tab
 roostctl tab open --project-id 1 --hold -- make test           # keep the tab open after it exits
+roostctl tab open --project-id 1 --shell -- claude --name a      # through your shell's startup files
 roostctl tab open --project-id 1 --after-tab 5 --focus -- vim   # next to tab 5, then focus it
 roostctl tab open --project-id 1 --no-activate -- make test     # open it without selecting it
 roostctl tab open --project-id 1 --cwd-from-tab 5 -- vim         # start where tab 5's cwd is
@@ -442,12 +481,79 @@ roostctl tab dump --tab 5 --scrollback 200   # 200 rows of history, then the vie
 | Flag | Effect |
 |---|---|
 | `-- <cmd…>` | Run this command in the tab. The tab **closes when the command exits** (hold=false) — standard terminal behavior. |
-| `--hold` | Keep the tab open after the command exits, dropping to an interactive shell (mirrors `command = … hold=true`). Only meaningful with a command. |
+| `--hold` | Keep the tab open after the command exits, dropping to an interactive `$SHELL` (mirrors `command = … hold=true`). Only meaningful with a command. With `$SHELL` unset or empty it is `/bin/sh`, and a warning on stderr says so. |
+| `--shell` | Run the command through your interactive `$SHELL`, so it gets the environment your shell's startup files set — see [below](#the-shell-flag). Needs a command; composes with `--hold`. |
 | `--after-tab <id>` | Place the new tab immediately after that tab (same project) instead of at the end. Best-effort: if that tab is gone by the time the reorder lands, the new tab stays at the end. |
 | `--focus` | Focus (activate) the new tab after opening. Under `local-backend = session` the focus waits, on the UI socket, for the window to list the new tab rather than answering `not-found` — from inside a session tab too, which [dials the window](#inside-a-session-tab). |
 | `--no-activate` | Open the tab without selecting it: the active project and tab stay where they were (`tab.open`'s `activate: false`). Without it, opening a tab selects it. Refused beside `--focus` (exit 2 `usage`). A server that predates the field — `Roost.app` through v0.0.20 among them — answers `unknown-field`, which is reported verbatim; nothing retries without the flag. |
 | `--cwd-from-tab <id>` | Start the new tab where that tab's working directory is, when the server can resolve one (`tab.open`'s `cwd_from_tab`; see [ipc.md](ipc.md)). Omitted ⇒ the field is absent on the wire, not sent as `null`. A host tab (`h<host>.<id>`) is refused: `cwd_from_tab` never crosses a host. A server that predates the field answers `unknown-field`, same as `--no-activate`. Refused beside `--here`. |
 | `--here` | `--cwd-from-tab $ROOST_TAB_ID`: start where the calling tab already is. Only accepted with no explicit `--socket`/`--target` naming another target — `$ROOST_TAB_ID` is otherwise not necessarily this call's own id space — including from inside a session tab, which still [dials the window](#inside-a-session-tab) that owns it. Anything else is exit 2 `usage`. Refused beside `--cwd-from-tab`. |
+
+### The `--shell` flag
+
+Without `--shell`, `-- <cmd…>` runs exactly as given, with the
+environment Roost itself has and no shell startup file read. A Roost
+started at login usually lacks the `PATH` entries your `~/.zshrc` or
+`~/.bashrc` add, so `-- claude` finds no `claude`. `--shell` runs the
+command through your interactive shell instead, started as a new tab's
+shell is (`-i`, and `-l -i` on macOS, where a tab is a login shell). The
+command reaches that shell as separate arguments, never as a script, so
+it needs no quoting beyond what your own shell already did:
+
+| `$SHELL` | The tab runs | With `--hold` |
+|---|---|---|
+| `sh`, `bash`, `zsh`, `dash`, `ksh` | `$SHELL -i -c 'exec "$@"' $SHELL <cmd…>` | `$SHELL -i -c 'set +e; trap : INT; "$@"; trap - INT; exec "$0" -i' $SHELL <cmd…>` |
+| `fish` | `fish -i -c 'exec $argv' -- <cmd…>` | `fish -i -c 'exec /bin/sh -c $argv[1] $argv[2..-1]' -- '<the script above>' fish <cmd…>` |
+
+The shell is picked by the basename of `$SHELL`, which must be an
+absolute path. In the `--hold` forms `set +e` keeps a startup file's
+`set -e` from closing the tab when the command fails, and `trap : INT`
+keeps a Ctrl-C that stops the command from stopping the shell too (the
+command itself still gets Ctrl-C as usual). fish has no `trap` that does
+this, so after fish's startup files have run, its `--hold` hands the
+command and the fallback to `/bin/sh`; the shell you land in is fish.
+
+What `--shell` promises:
+
+- the command runs with the environment your shell's startup files set;
+- each argument arrives as one word, whatever spaces, quotes, `$`,
+  backslashes, newlines or emptiness it holds;
+- without `--hold` the command *is* the tab's process (the shell `exec`s
+  it), so the tab closes when it exits; with `--hold` the shell runs it,
+  then replaces itself with a fresh interactive shell, also after a
+  failure or a Ctrl-C.
+
+Its limits:
+
+- the wrapper is built where `roostctl` runs, from that machine's
+  `$SHELL` path and that platform's flags, so it describes a tab on the
+  same machine;
+- the shell is the caller's `$SHELL`, read by `roostctl`, not the one the
+  server's own tabs start;
+- the command must be a program on `PATH`, not a shell function or
+  alias; under zsh, a function or builtin your startup files define with
+  the command's name runs instead of the program;
+- Roost's shell integration is not loaded in that shell;
+- bash, zsh and dash are tested by running them; fish was checked by hand
+  against fish 4.9.3, and the same tests run it when a `fish` is on
+  `PATH` or `ROOST_TEST_FISH` names one. CI has none, so there fish is
+  covered by the tests of its argv only.
+
+Exit 2 (`usage`), before anything is sent:
+
+- `--shell` with no command after `--` (a tab with no command already
+  runs your shell);
+- a command whose first word starts with `-`, which the shell's `exec`
+  would read as an option;
+- a `$SHELL` that is not an absolute path, since a relative one would be
+  looked up from the tab's directory;
+- a `$SHELL` it does not support (`csh`, `tcsh`, `nu`, `xonsh`, …); the
+  message names the supported shells;
+- a `$SHELL` that is not valid UTF-8 (with `--hold` too).
+
+An unset or empty `$SHELL` is `/bin/sh`, with a warning on stderr.
+`--shell` is built by `roostctl` into `tab.open`'s `argv`, as `--hold`
+is, so it works against any server version.
 
 **The caller's opener.** `tab open` (and [`open`](#open)) also state who is opening the tab, so the new tab's display, bus, agent and SSH variables reflect the caller (see [Tab environment](ipc.md#tab-environment)). A `roostctl` whose own environment is an SSH context (any of `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY` set) declares itself remote with `origin` (its `SSH_CONNECTION` and `SSH_CLIENT`); otherwise it sends `env` with its `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS` and `SSH_AUTH_SOCK` (an empty `{}` when it has none). This holds on whichever socket it dials, and through a UI socket under `local-backend = session` the session sees the original caller's fields. A server that refuses `env` or `origin` by name with `unknown-field` is asked once more without them; any other `unknown-field` (`activate`, say) is reported as it always was.
 
@@ -555,26 +661,40 @@ still land.
 
 ## `wait`
 
-Block until a tab reaches a condition, then exit `0` — the no-`sleep`
-synchronization primitive for scripts, tests and agents. At least one
-condition is required; when several are given, all must hold.
+Block until a tab, or the first of several, reaches a condition, then
+exit `0` — the no-`sleep` synchronization primitive for scripts, tests
+and agents. At least one condition is required. `--state` and `--text`
+must both hold when both are given; `--gone` with `--state` means "a
+listed state, or closed".
 
 ```bash
 roostctl wait --tab 5 --state idle            # until the agent state is idle
 roostctl wait --tab 5 --text 'BUILD OK'       # until the viewport contains a string
 roostctl wait --tab 5 --gone                  # until the tab is closed
 roostctl wait --tab 5 --state idle --no-timeout --json
+roostctl wait --tab 11,12 --tab 13 --state idle --state needs_input --gone --timeout 900
 ```
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `--state` | string | — | Wait until the tab's agent state equals this (`none`/`running`/`needs_input`/`idle`) |
-| `--text` | string | — | Wait until the viewport (via `tab.dump`) contains this substring. Pick a needle from command *output*, not the echoed command |
-| `--gone` | flag | `false` | Wait until the tab no longer exists. Cannot be combined with `--state` or `--text` |
+| `--state` | string, repeatable | — | Wait until the tab's agent state is one of these (`none`/`running`/`needs_input`/`idle`) |
+| `--text` | string | — | Wait until the viewport (via `tab.dump`) contains this substring. Pick a needle from command *output*, not the echoed command. One tab only: with more than one, `usage` (exit 2), since it polls `tab.dump` |
+| `--gone` | flag | `false` | Wait until the tab no longer exists. With `--state`, either ends the wait. Cannot be combined with `--text` |
 | `--timeout` | float | `5.0` | Give up after this many seconds, every call to the socket included. `0` checks once: exit `0` if the condition already holds, `4` if not. A value that is not a finite number of seconds (`inf`, `nan`), or too long to set a deadline by, is `usage` (exit 2), never "forever" |
 | `--no-timeout` | flag | `false` | Wait for as long as it takes. Cannot be combined with `--timeout` (exit 2) |
 | `--interval-ms` | int | `100` | How often `--text` re-reads the viewport |
-| `--tab` | bare id | `$ROOST_TAB_ID`, then the UI's active tab | Target tab. A host tab (`h<host>.<id>`) is refused with `usage` (exit 2): the stream is the local workspace's |
+| `--tab` | bare id, repeatable, comma lists | `$ROOST_TAB_ID`, then the UI's active tab | The tabs to watch, `--tab 11,12 --tab 13`. A duplicate is dropped, keeping its first position; an empty element (`11,,12`) is `usage` (exit 2). A host tab (`h<host>.<id>`) anywhere in the list is refused with `usage` (exit 2): the stream is the local workspace's |
+
+**Several tabs.** The wait ends when **any one** listed tab satisfies the
+conditions. It is one subscription, one fence and one snapshot for the
+whole set; a whole snapshot or commit is applied to every tab before a
+winner is chosen, and when several qualify at once the first in `--tab`
+order wins. A tab id that is not there never satisfies a state (not even
+`none`) and satisfies `--gone` at once; a watched tab that closes during a
+wait without `--gone` simply can no longer satisfy it. The check is
+level-triggered: a tab that already qualifies when the wait starts ends it
+at once. So a caller waiting on a set of workers lists only the tabs it is
+still waiting on, dropping each one it has handled.
 
 **Where it listens.** `wait` asks the UI's `identify` which socket owns
 the tabs, and follows that socket's [event stream](ipc.md#eventssubscribe)
@@ -621,7 +741,11 @@ between them), the sequence is retried three times and then exits 1
 `connection`.
 
 **Exits.** `0` once the condition holds; **4** (`timeout`) if `--timeout`
-elapses first, including while a backend switch in flight holds the wait off
+elapses first, with nothing on stdout. With several tabs the message names
+each with the state it was last seen in, `closed` for one that is not
+there: "timed out after 900s waiting for tabs 11 (running), 12 (closed)"
+(just the ids if it ran out before the first snapshot). It times out the
+same way while a backend switch in flight holds the wait off
 (re-checked every `--interval-ms`, never past the deadline) and inside a call
 the socket has not answered — "timed out after 1s waiting for tab 5
 (tab.dump did not answer)" — before plan 066 it exited 1, which a script
@@ -633,15 +757,60 @@ connection, not a condition still pending. 2 `usage` for a bad command line,
 including a `--timeout` that is not a finite number of seconds; 1 for
 everything in [Exit codes](#exit-codes).
 
+Without `--json`, a wait on several tabs, or on `--state` with `--gone`,
+prints one line naming the tab that ended it and how: `tab 12: idle`,
+`tab 12: gone`, or for `needs_input`, what the agent is waiting on when it
+said — `tab 12: needs_input (permission: trust this folder)`, from the
+program-status record's `kind: msg`, else the agent's `detail`, with any
+newline or other control character in that text printed as a space. So a
+coordinator that has narrowed its list to one worker still learns which of
+the two ended the wait. Any other wait on one tab prints nothing.
+
 With `--json`, success prints:
 
 ```json
-{"tab_id": "5", "satisfied": {"state": "idle", "text": null, "gone": null}, "after_ms": 812}
+{
+  "tab_id": "12",
+  "satisfied": {"state": "needs_input", "text": null, "gone": null},
+  "after_ms": 812,
+  "reason": "state",
+  "tabs": [
+    {"tab_id": "11", "exists": true, "state": "running", "lifecycle": "working",
+     "detail": "Bash", "status": null, "last_report_age_s": 4},
+    {"tab_id": "12", "exists": true, "state": "needs_input", "lifecycle": "waiting",
+     "detail": null,
+     "status": {"state": "blocked", "kind": "permission", "msg": "trust this folder"},
+     "last_report_age_s": 0}
+  ]
+}
 ```
 
-Each `satisfied` field is `null` unless its flag was given: `state` is the
-state the tab was seen in, `text` the needle that was found, `gone` is
-`true`. `after_ms` counts from the command's start, dialling included.
+`tab_id` is the tab that ended the wait. Each `satisfied` field is `null`
+unless its flag was given: `state` is the state the tab was seen in,
+`text` the needle that was found, `gone` is `true`. `after_ms` counts from
+the command's start, dialling included. `reason` is `gone` when the tab
+that ended the wait is closed, else `text` when `--text` was given, else
+`state`.
+
+`tabs` has one entry per watched tab, in `--tab` order (one entry for a
+one-tab wait), as the wait last saw it: built from the fenced `tab.list`
+snapshot and updated by `tab.state_changed`, `tab.closed`, `tab.opened`
+and `agent_report.changed` as they arrive.
+
+| Field | Meaning |
+|---|---|
+| `exists` | The tab is there |
+| `state` | Its agent state, `null` when it is not there |
+| `lifecycle` | The effective lifecycle (`inactive`/`working`/`waiting`/`finished`/`failed`): program status's when the tab has records, else the hook layer's. Unlike `state`, it tells `waiting` from `failed`. `null` when the tab is not there, or when it would not match `state`, which is what a Roost that sends no lifecycle axes looks like |
+| `detail` | The owning agent's `ownership.detail` |
+| `status` | The program-status record that decides the tab: `{state, kind, msg}`, `kind` and `msg` `null` when the program sent none |
+| `last_report_age_s` | Whole seconds since the later of the agent's last accepted report (`ownership.last_event_at`) and the record's `updated_at`, by this machine's clock and never negative |
+
+Every field the server did not send is `null`, so the shape holds against
+an older Roost. `last_report_age_s` is the age of the last report *this
+wait saw*: a harness can work for a long time without reporting, so an old
+report is a reason to look at the tab (`tab dump`), not proof that it is
+stuck.
 
 ## `events`
 
@@ -723,6 +892,7 @@ no single convention `ensure` could join instead.
 roostctl open --project "review" --cwd "$PWD" -- bash -lc 'make test'
 roostctl open --project "review" --title "review" --focus -- vim
 roostctl open --project "review" --hold -- make test   # keep the tab open after it exits
+roostctl open --project "review" --shell -- codex      # found through your shell's startup files
 ```
 
 The one-shot agent verb: `project.ensure` (find-or-create, by exact name),
@@ -733,9 +903,9 @@ another caller into a second project of the same name (#221). `--cwd`
 defaults to `$PWD` and is used for **both** calls: the project (if this call
 creates it) and the new tab. Without `-- cmd…` the tab opens the default
 shell, same as [`tab open`](#tab-open-close-send-resize-reorder-dump);
-`--hold`, `--focus` and `--no-activate` compose exactly as they do there
-(`--focus` with `--no-activate` is exit 2 `usage`, before anything is
-sent).
+`--hold`, [`--shell`](#the-shell-flag), `--focus` and `--no-activate`
+compose exactly as they do there (`--focus` with `--no-activate` is exit 2
+`usage`, before anything is sent).
 
 Always prints `{"project", "tab", "created"}` — the ensured project, the
 opened tab, and whether the project was just created — **with or
@@ -745,6 +915,7 @@ without `--json`**: this is an agent verb, not a human-typed one.
 
 | Exit | `code` | When |
 |---|---|---|
+| 2 | `usage` | One of [`--shell`'s refusals](#the-shell-flag): no command after `--`, a command starting with `-`, or a `$SHELL` that is relative, unsupported or not UTF-8; nothing is sent |
 | 1 | `busy` | `identify --json`'s `local_backend_switch` shows a backend switch in progress — the project set is mid-flight, so a name resolved against it may not hold; the same `busy` the server itself answers with; retry once it settles |
 | 1 | *the server's own* | `tab.open`'s own refusal, verbatim — most notably `not-found` if the ensured project vanished between the two calls (a backend switch landing in that window, say). **The two calls are not atomic with each other**, only each is atomic on the server, so this is possible even though `ensure` itself never races another `ensure` |
 
@@ -1129,22 +1300,158 @@ tab-resolution convenience.
 
 ## `skill`
 
-Print the agent skill — the same `skills/roost/SKILL.md` the [Claude
-Code plugin and `npx skills add`](../guides/agent-skill.md#install)
-install, byte for byte, so the binary and the published skill cannot
-disagree:
+The agent skill that teaches a coding agent to drive Roost with
+`roostctl`: `skills/roost/` in the repo, built into the binary. It
+follows the shared `cli-skills` convention that other agent CLIs
+(craze, parcel, nocturn) use, so every harness finds the same single
+copy on disk. Neither verb needs a running Roost: an agent reads the
+skill to learn how to find one.
 
 ```bash
-roostctl skill              # the skill as markdown, on stdout
-roostctl skill --json       # {"topic","format","content"}
+roostctl skill                      # help, exit 0
+roostctl skill show                 # SKILL.md as markdown, on stdout
+roostctl skill show --json          # {"topic","format","content"}
+roostctl skill install              # ~/.agents/skills/roost + a link in ~/.claude/skills, if ~/.claude exists
+roostctl skill install --no-claude  # ~/.agents/skills/roost only
+roostctl skill install --project    # ./.agents/skills/roost only
 ```
 
-Needs no running Roost — an agent reads the skill to learn how to find
-one. `--json` prints `{"topic": "roost", "format": "markdown",
-"content": "<the skill's markdown>"}`; without it, the raw markdown
-goes to stdout. See the [Agent Skill](../guides/agent-skill.md) guide
-for what the skill covers and how it relates to [Agent
-Hooks](../guides/agents.md).
+Bare `roostctl skill` prints its help and exits 0. That is the one
+command group where a bare call is not a `usage` error (see [Exit
+codes](#exit-codes)), because the convention says so for every CLI that
+ships a skill: an agent that runs it learns the two verbs in one step.
+`roostctl skill --json` with no subcommand is `usage` (exit 2), pointing
+at `skill show --json`. An unknown subcommand is `usage` with one fixed
+message that does not repeat the word given.
+
+Up to Roost 0.1.0, bare `roostctl skill` printed the skill itself; that
+is now `roostctl skill show`.
+
+### `skill show`
+
+```bash
+roostctl skill show [<reference>]
+```
+
+Prints `SKILL.md` from the copy built into this `roostctl`: byte for
+byte what [`skill install`](#skill-install) from the same binary writes.
+The [other install routes](../guides/agent-skill.md#install) fetch the
+repository's copy, which can be newer. With a name, it prints the
+reference file `references/<name>.md` instead. A name that is not one is
+`usage` (exit 2), and the message lists the names there are.
+
+`--json` prints `{"topic", "format": "markdown", "content"}`: `topic`
+is `roost` for `SKILL.md` and the reference's name otherwise, and
+`content` is the file's text. A reader that closes the pipe early
+(`roostctl skill show | head`) is not a failure.
+
+### `skill install`
+
+```bash
+roostctl skill install [--no-claude] [--project] [--claude] [--force] [--json]
+```
+
+Writes the skill into `~/.agents/skills/roost/`, where Codex, Cursor,
+Antigravity and craze look for skills, and makes `<claude dir>/skills/roost`
+a symlink to it for Claude Code. `<claude dir>` is `~/.claude`, or
+`$CLAUDE_CONFIG_DIR` when that is set (relative to `$HOME` if it is
+relative), the same directory Claude Code reads; with `--project` it is
+always `./.claude`. A `$CLAUDE_CONFIG_DIR` that is set but not UTF-8 is
+`failed` rather than read as unset; `--no-claude` (or `--project`) does
+not read it. It writes only when you run it; Roost never runs it for
+you.
+
+**In your home the link follows Claude Code.** When `<claude dir>` does
+not exist, the install makes no link and creates nothing there, since a
+`~/.claude` it made would read as Claude Code installed. The skill is
+still installed, `link` and `target` are absent, and `note` says so. Run
+the install again once Claude Code is installed, or pass `--claude` to
+make the link (and the directory) anyway. A failed install removes any
+Claude directory it created; an empty `~/.agents/skills/` it created is
+left, as that directory belongs to the convention.
+
+| Flag | Effect |
+|---|---|
+| *(none)* | User scope: `~/.agents/skills/roost/`, and the `<claude dir>/skills/roost` link when `<claude dir>` exists |
+| `--no-claude` | Write only `~/.agents/skills/roost/`; neither create nor touch the link |
+| `--project` | Project scope: `./.agents/skills/roost/` in the current directory, and no `./.claude/skills/roost` link |
+| `--claude` | Make the link, creating the Claude directory if it is missing: with `--project`, `./.claude/skills/roost`; in your home, `<claude dir>/skills/roost` even when Claude Code is not installed yet. Combined with `--no-claude` it is `usage` (exit 2) |
+| `--force` | Replace an unmanaged directory, a regular file or a foreign symlink at either destination. A symlink is replaced itself; what it points to is never deleted |
+| `--json` | Print the result as one JSON object on stdout, and a failure as the usual `{"error":{"code","message"}}` on stderr |
+
+The directory holds every file of the skill plus `.roostctl-managed`, a
+marker whose first line is `managed by roostctl skill install
+(<version>)` and whose other lines list the files that install wrote.
+The marker is how a later run tells its own copy from yours:
+
+- A missing or empty directory is installed without `--force`. One with
+  the marker and only the files the marker lists is replaced, or left
+  alone when it already matches byte for byte (`unchanged`). A non-empty
+  directory without a valid marker, one holding a file the marker does
+  not list, a marker that cannot be read (the message gives the cause),
+  a regular file and a symlink are refused unless `--force` is given.
+  Finder's `.DS_Store` files, at any depth, are the one exception: they
+  count as neither yours nor the skill's, so they never make a copy
+  unmanaged or changed, and a replacement drops them with the old copy.
+  Any other name, `.DS_Store.bak` or a directory named `.DS_Store`
+  included, is refused.
+  The directory is checked again once it has been moved aside, so a file
+  written into it while the install ran is never deleted without
+  `--force`: the directory is put back and the install refused.
+- The link: a missing one is created, one that already resolves to the
+  skill directory is kept exactly as it is (even if its target is
+  absolute), a dangling one that names the skill directory's place is
+  recreated without `--force`, and anything else is refused unless
+  `--force` is given. A link this command creates is always relative,
+  computed against the real directory it lives in, so `~/.claude` may
+  itself be a symlink into a dotfiles repository. A link that does not
+  resolve to the skill directory fails the install.
+- Nothing is written until every check passes. A `.agents`, `.claude`
+  or `skills` that is a file is refused; under `--project` one that is a
+  symlink is refused too, so a repository cannot point the install
+  outside itself. Two destinations that are the same place, or where one
+  holds the other (`~/.claude/skills` a link to `~/.agents/skills`, or
+  `CLAUDE_CONFIG_DIR` pointing into `~/.agents`, say), are refused even
+  with `--force`: pass `--no-claude`.
+- The new copy is staged in the directory that holds `skills/` (so a
+  `skills/` that is a separate mount point fails, naming the rename
+  that could not cross it, and leaves nothing behind), swapped in with a
+  rename, and the old copy deleted only after the link is in place. A
+  failure after the swap puts both destinations back; if putting them
+  back fails too, the message says where the previous copy is.
+- If deleting an old copy fails once both destinations are in place, the
+  install still succeeds and `note` names the path left behind.
+
+`--json` prints:
+
+| Field | Meaning |
+|---|---|
+| `skill` | `roost` |
+| `version` | This `roostctl`'s version, which the marker records |
+| `scope` | `user` or `project` |
+| `status` | `installed` (nothing was there), `updated` (a file, the marker or the link changed), or `unchanged` |
+| `dir` | The skill directory, absolute |
+| `link` | The `skills/roost` link in the Claude directory, absolute. Absent when no link is managed: `--no-claude`, `--project` without `--claude`, or a home where `<claude dir>` does not exist |
+| `target` | The link's stored target: relative for a link this command made, whatever it was for a link it kept. Absent with `link` |
+| `files` | The skill's files, relative to `dir`, not counting the marker |
+| `note` | Present only with something to say: that `<claude dir>` does not exist, so no link was made, and how to make it; that Claude Code already loads the skill from the Roost plugin as `roost:roost` (enabled in `<claude dir>/settings.json`, or handed to this tab through `CLAUDE_CODE_PLUGIN_DIRS`), so the link duplicates it, with the `rm` that removes it (no command is printed for a path that is not UTF-8); or where a previous copy could not be deleted |
+
+A path that is not UTF-8 is printed with U+FFFD in place of the bytes
+that are not. Without `--json` it prints the status and the two paths,
+and the note, if any, on stderr.
+
+| Exit | When |
+|---|---|
+| 0 | Installed, updated or unchanged |
+| 1 | `failed`: a refusal (the message says what is there and to re-run with `--force`, or with `--no-claude` for overlapping destinations), `HOME` not an absolute path, a `CLAUDE_CONFIG_DIR` that is not UTF-8 (re-run with `--no-claude`), or a write that failed |
+| 2 | `usage`: `--claude` with `--no-claude`, or an unknown flag |
+
+**After upgrading Roost, run the same install again**: the same flags,
+and for `--project` from the same directory. The installed copy does
+not follow the binary; the run reports `updated` and replaces it.
+Inside a Roost tab Claude Code needs none of this: its Roost plugin
+carries the skill, and the [Agent Skill](../guides/agent-skill.md)
+guide says when to pass `--no-claude`.
 
 ## `schema`
 
@@ -1367,8 +1674,14 @@ roostctl: <code>: <message>
 
 A command line clap refuses keeps clap's usage text after that line, and
 a command given no subcommand at all (`roostctl tab`) prints its help
-instead. `doctor` and `session status` still print their report on
-stdout when they fail.
+instead and exits 2. The exception is bare [`roostctl skill`](#skill),
+which prints its help and exits 0, as the `cli-skills` convention every
+skill-shipping CLI follows requires. `doctor` and `session status` still
+print their report on stdout when they fail.
+
+A reader that closes stdout early (`roostctl tab list --json | head -n 1`)
+only stops the output: the command still finishes its work and exits
+with its own status, never a panic.
 
 With `--json` (read off the raw command line even when parsing itself
 failed), the line is a JSON envelope instead:
@@ -1389,7 +1702,8 @@ failed), the line is a JSON envelope instead:
 | 1 | *the server's own* | The server refused the request; its code is passed through verbatim (`not-found`, `invalid-param`, `unknown-op`, …) |
 | 1 | `unsupported` | This server does not serve an op the command needs |
 | 1 | `checks-failed` | `doctor` found a failing check; the report itself is on stdout |
-| 1 | `failed` | Something on this machine outside the wire: a file that could not be written, a binary that could not be found, an unset `$HOME` |
+| 1 | `failed` | Something on this machine outside the wire: a file that could not be written, a binary that could not be found, an unset `$HOME`, stdout that could not be written for a reason other than its reader closing, or [`skill install`](#skill-install) refusing to replace what it did not write |
+| 1 | `blocked` | `tab prompt` found the tab waiting on a person (a permission, trust or question block) or at a password prompt and wrote nothing; `--force` writes anyway. CLI-local: no server answers this code |
 | 3 | `not-running` | `session status` found no session running |
 | 4 | `timeout` | `wait`'s or `tab prompt`'s condition did not hold before `--timeout` |
 | 4 | `stalled` | `tab prompt` wrote the prompt and the tab reached no `running` within `--activity-timeout`. CLI-local: no server answers this code |

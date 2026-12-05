@@ -13,7 +13,7 @@
 //!   roostctl tab focus [--tab ID]
 //!   roostctl tab list
 //!   roostctl tab set-state --state STATE [--tab ID]
-//!   roostctl tab open --project-id N [--cwd … | --cwd-from-tab ID | --here] [--after-tab ID] [--focus | --no-activate] [--hold] [-- <cmd…>]
+//!   roostctl tab open --project-id N [--cwd … | --cwd-from-tab ID | --here] [--after-tab ID] [--focus | --no-activate] [--hold] [--shell] [-- <cmd…>]
 //!   roostctl tab close [--tab ID]
 //!   roostctl tab send [--tab ID] --bytes 'echo hi\n' [--raw]
 //!   roostctl tab send [--tab ID] --bytes-base64 BASE64
@@ -28,7 +28,7 @@
 //!     [--attention set|clear|preserve] [--severity info|warn|error]
 //!     [--title T] [--body B] [--detail D] [--metadata KEY=VALUE]...
 //!   roostctl project {list,create,ensure,rename,delete,reorder}
-//!   roostctl open --project NAME [--cwd …] [--title T] [--focus | --no-activate] [--hold] [-- <cmd…>]
+//!   roostctl open --project NAME [--cwd …] [--title T] [--focus | --no-activate] [--hold] [--shell] [-- <cmd…>]
 //!   roostctl palette {open,state,query,activate,dismiss}
 //!   roostctl screenshot [--out PATH] [--scale 1|2]
 //!   roostctl render-stats [--reset]
@@ -41,7 +41,7 @@
 //!   roostctl host {add,list,remove,connect,disconnect}
 //!     add: --label, --target, [--verify]; the last three: --id
 //!   roostctl rpc <op> [params]
-//!   roostctl skill
+//!   roostctl skill {show [REFERENCE],install}
 //!
 //! `--json` is global: every verb but the two hooks prints one JSON
 //! document with it, and every failure goes through [`CliError`]'s one
@@ -68,6 +68,9 @@
 //! `wait` and `tab prompt` goes to the window that owns the session
 //! instead (see [`window`]).
 
+#[macro_use]
+mod stdout;
+
 mod agent_install;
 mod cli_link;
 mod doctor;
@@ -78,6 +81,7 @@ mod opener;
 mod prompt;
 mod report;
 mod session;
+mod skill_install;
 mod wait;
 mod window;
 
@@ -146,11 +150,6 @@ const MUTATING_TAB_VERBS: &[&str] = &[
     "tab take-size",
 ];
 
-/// The agent skill `roostctl skill` prints: the repo's `skills/roost/SKILL.md`,
-/// which the Claude Code plugin and `npx skills add` also install, so the
-/// binary and the published skill cannot disagree.
-const SKILL: &str = include_str!("../../../skills/roost/SKILL.md");
-
 /// The pinned JSON Schema bundle `roostctl schema` prints:
 /// `roost_ipc::schema::bundle_json()`, checked in at
 /// `docs/reference/api/roost-ipc.schema.json` and kept byte-identical to
@@ -189,7 +188,8 @@ const NO_TAB: &str = "no --tab and ROOST_TAB_ID is unset; refusing to guess the 
                   time. A failure prints `roostctl: <code>: <message>` on \
                   stderr, or \
                   {\"error\":{\"code\",\"message\"}} under --json.",
-    after_help = "Driving Roost from an agent? `roostctl skill` prints the skill; \
+    after_help = "Driving Roost from an agent? `roostctl skill show` prints the skill and \
+                  `roostctl skill install` installs it for your agents; \
                   docs: https://charliek.github.io/roost/guides/automation/"
 )]
 struct Args {
@@ -284,9 +284,16 @@ enum Cmd {
     Identify,
     /// Block until a tab reaches a condition, then exit 0 — the
     /// no-`sleep` synchronization primitive for scripts and tests. At least
-    /// one of `--state` / `--text` / `--gone` is required; when several are
-    /// given, all must hold. Exits 4 (`timeout`) if `--timeout` elapses
-    /// first.
+    /// one of `--state` / `--text` / `--gone` is required; `--state` and
+    /// `--text` must both hold when both are given, and `--gone` with
+    /// `--state` is "a listed state, or closed". Exits 4 (`timeout`) if
+    /// `--timeout` elapses first.
+    ///
+    /// Several tabs (`--tab 11,12 --tab 13`): the wait ends at the first
+    /// that satisfies the conditions, the first in `--tab` order on a tie.
+    /// A wait on several tabs, or on `--state` with `--gone`, prints one
+    /// line naming the tab and how it ended (`tab 12: idle`, `tab 12:
+    /// gone`); any other prints nothing. `--text` takes one tab.
     ///
     /// Event-driven where the tabs' socket streams its events: an
     /// in-process UI, or the local session `identify` names under
@@ -298,8 +305,10 @@ enum Cmd {
     /// carry across a local-backend switch or a restart, so either exits 1
     /// (`connection`), as do a second loss and a session that stops.
     ///
-    /// `--json` prints `tab_id`, `satisfied` (`state`, `text` and `gone`,
-    /// each `null` unless its flag was given) and `after_ms`.
+    /// `--json` prints `tab_id` (the tab that satisfied it), `satisfied`
+    /// (`state`, `text` and `gone`, each `null` unless its flag was
+    /// given), `after_ms`, `reason` (`state`, `text` or `gone`) and
+    /// `tabs`, each watched tab as last seen.
     Wait(wait::Args),
     /// Print the event stream, one JSON line per event, until it ends.
     ///
@@ -351,10 +360,11 @@ enum Cmd {
     /// created — with or without `--json`: this is an agent verb, not a
     /// human-typed one. `--cwd` defaults to `$PWD`, for both the ensure
     /// and the open. Without `-- cmd…` the tab opens the default shell,
-    /// same as `tab open`; `--hold`, `--focus` and `--no-activate`
-    /// compose exactly as they do there — `--focus` runs a follow-up
-    /// `tab.focus` and nothing else ever does, and `--no-activate` asks
-    /// `tab.open` itself to leave the selection where it was.
+    /// same as `tab open`; `--hold`, `--shell`, `--focus` and
+    /// `--no-activate` compose exactly as they do there — `--focus` runs
+    /// a follow-up `tab.focus` and nothing else ever does, and
+    /// `--no-activate` asks `tab.open` itself to leave the selection
+    /// where it was.
     ///
     /// Refuses `busy` (exit 1) while `identify.local_backend_switch`
     /// shows a switch in progress: the project set is mid-flight, so a
@@ -387,6 +397,11 @@ enum Cmd {
         /// meaningful with a command.
         #[arg(long, default_value_t = false)]
         hold: bool,
+        /// Run the command through your interactive `$SHELL`, so it finds
+        /// what your shell's startup files put on `PATH` (mirrors `tab
+        /// open --shell`). Needs a command after `--`.
+        #[arg(long, default_value_t = false)]
+        shell: bool,
         /// Command + args to run in the tab, after `--`. Empty ⇒ the
         /// default shell.
         #[arg(last = true)]
@@ -508,11 +523,15 @@ enum Cmd {
         /// stdin. Omitted ⇒ `{}`.
         params: Option<String>,
     },
-    /// Print the agent skill: the `SKILL.md` that teaches a coding agent
-    /// to drive Roost with this CLI, byte for byte as the plugin installs
-    /// it. Needs no running Roost. `--json` prints
-    /// `{"topic":"roost","format":"markdown","content"}`.
-    Skill,
+    /// The agent skill that teaches a coding agent to drive Roost with
+    /// this CLI: `skill show` prints it, `skill install` installs it where
+    /// agents look. Bare `skill` prints this help and exits 0. Needs no
+    /// running Roost.
+    #[command(allow_external_subcommands = true)]
+    Skill {
+        #[command(subcommand)]
+        cmd: Option<SkillCmd>,
+    },
     /// Print the wire's JSON Schema bundle: every op's params and
     /// result, every event's data, and the envelopes around them
     /// (`docs/reference/api/roost-ipc.schema.json`), byte for byte as
@@ -545,6 +564,35 @@ enum Cmd {
         #[arg(long, value_enum, default_value = "auto")]
         color: doctor::ColorMode,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum SkillCmd {
+    /// Print `SKILL.md`, byte for byte as `skill install` from this
+    /// `roostctl` writes it, or one of its reference files by name. `--json` prints
+    /// `{"topic","format":"markdown","content"}`, `topic` being `roost` for
+    /// `SKILL.md` and the reference's name otherwise.
+    Show {
+        /// A reference file by its name without `.md`
+        /// (`references/<name>.md`). Omitted, `SKILL.md`.
+        reference: Option<String>,
+    },
+    /// Install the skill into `~/.agents/skills/roost/`, where Codex,
+    /// Cursor, Antigravity and craze look, and link
+    /// `~/.claude/skills/roost` (`$CLAUDE_CONFIG_DIR/skills/roost` when
+    /// that is set) to it for Claude Code. The link is made only when
+    /// that directory exists (the note says so otherwise); `--claude`
+    /// makes it anyway. Run the same command again after upgrading Roost:
+    /// the installed copy does not follow the binary.
+    ///
+    /// Refuses (exit 1) to replace anything it did not install unless
+    /// `--force` is given, and never replaces a destination that is the
+    /// other one, or inside it. `--json` prints
+    /// `{skill, version, scope, status, dir, link?, target?, files, note?}`,
+    /// `status` being `installed`, `updated` or `unchanged`.
+    Install(skill_install::Args),
+    #[command(external_subcommand)]
+    Unknown(Vec<OsString>),
 }
 
 #[derive(Subcommand, Debug)]
@@ -696,7 +744,10 @@ enum TabCmd {
     /// (e.g. `roostctl tab open --project-id 1 -- htop`). Without a
     /// command the tab opens the default shell. By default the tab
     /// closes when the command exits (hold=false); `--hold` keeps it
-    /// open by dropping to an interactive shell afterward.
+    /// open by dropping to an interactive shell afterward. The command
+    /// runs as given, with Roost's environment; `--shell` runs it through
+    /// your interactive `$SHELL` instead, so what your startup files set
+    /// up (`PATH` above all) is there.
     Open {
         /// The project to open the tab in.
         #[arg(long)]
@@ -730,6 +781,12 @@ enum TabCmd {
         /// meaningful with a command after `--`.
         #[arg(long, default_value_t = false)]
         hold: bool,
+        /// Run the command through your interactive `$SHELL` (sh, bash,
+        /// zsh, dash, ksh or fish), so it finds what your shell's startup
+        /// files put on `PATH`. Without `--hold` the command replaces the
+        /// shell. Needs a command after `--`.
+        #[arg(long, default_value_t = false)]
+        shell: bool,
         /// Start the new tab where this tab's working directory is,
         /// when the server can resolve one (see `ipc.md`'s `tab.open`).
         /// Omitted ⇒ the key is absent on the wire, not `null`. A host
@@ -864,6 +921,12 @@ enum TabCmd {
     /// race-free form of `tab send` followed by `wait`. Needs `--tab` or
     /// `ROOST_TAB_ID`.
     ///
+    /// The Enter follows the text 200 ms later, so an agent busy for a
+    /// moment does not read the two as one paste; if a `stalled` prompt's
+    /// text still sits in the input box, send Enter alone to that tab
+    /// with `tab send --tab <id> --bytes '\r'` rather than prompting
+    /// again.
+    ///
     /// The stream is subscribed and fenced **before** the writes, and
     /// both writes go on the connection that subscription checked the
     /// identity of — so a turn that starts and ends quickly cannot slip
@@ -876,6 +939,16 @@ enum TabCmd {
     /// **already running** when the stream was fenced has no start left
     /// to catch: the writes still go through, the gate is skipped, and
     /// `started_after_ms` is `null`.
+    ///
+    /// Writes nothing and exits 1 `blocked` when the snapshot taken before
+    /// the first write shows the tab waiting on a person (a permission,
+    /// trust or question block) or at a password prompt; `--force` writes
+    /// anyway. Best-effort: a dialog that appears after that snapshot is
+    /// not caught. And `waiting` stays until something reports otherwise,
+    /// so a tab can read it with no dialog on screen (after `tab
+    /// set-state --state needs_input`, or an agent without status records
+    /// whose dialog was dismissed): `tab dump` shows which, and `--force`
+    /// is the answer then.
     ///
     /// Exits 4 `stalled` when the tab reaches no `running` within
     /// `--activity-timeout`, 4 `timeout` when `--timeout` runs out, and
@@ -1034,7 +1107,10 @@ async fn main() {
             .map(|p| p.display().to_string())
     });
     let environment = Environment::from_process();
-    let code = match run(args, tab_env.as_deref(), cwd_env.as_deref(), &environment).await {
+    let code = match run(args, tab_env.as_deref(), cwd_env.as_deref(), &environment)
+        .await
+        .and_then(stdout::finish)
+    {
         Ok(code) => code,
         Err(error) => report(&error, json),
     };
@@ -1054,7 +1130,10 @@ fn report(error: &CliError, json: bool) -> i32 {
 /// A command line clap would not accept, rendered like every other
 /// failure. `--help` and `--version` are not failures and still print to
 /// stdout; a missing subcommand prints clap's help unchanged, because
-/// that help is the usage text.
+/// that help is the usage text. `skill` never gets here without one: its
+/// subcommand is optional, because the `cli-skills` convention every
+/// agent CLI of this kind follows has a bare `skill` print help and exit
+/// 0 ([`run_skill`]).
 fn refuse_command_line(error: &clap::Error, argv: &[OsString]) -> i32 {
     use clap::error::ErrorKind;
     if matches!(
@@ -1140,8 +1219,8 @@ async fn run(
         // dotfiles.
         Cmd::Claude(ClaudeCmd::Install) => claude_install(json),
         // An agent reads the skill to learn how to find a Roost, so it
-        // must print with none running.
-        Cmd::Skill => write_skill(&mut std::io::stdout().lock(), json),
+        // must print, and install, with none running.
+        Cmd::Skill { cmd } => run_skill(cmd, json),
         // Same reasoning as `skill`: a schema consumer reads the
         // contract to learn how to talk to a Roost, so it must print
         // with none running, and it never dials a socket.
@@ -1214,11 +1293,7 @@ async fn run_doctor(
     };
     let report = doctor::evaluate(&doctor::collect(selector, environment, tab).await);
     let rendered = doctor::render(&report, json, style, verbose).map_err(CliError::failed)?;
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(rendered.as_bytes())
-        .and_then(|()| stdout.flush())
-        .map_err(|e| CliError::Failed(format!("write the report: {e}")))?;
+    stdout::write(rendered.as_bytes());
     report.verdict()
 }
 
@@ -1349,7 +1424,7 @@ async fn run_on_ui(
             if json {
                 print_json(&resp)?;
             } else {
-                println!(
+                outln!(
                     "socket={}\npid={}\nactive_project={}\nactive_tab={}\nui_version={}\nproto_version={}\napp_id={}",
                     resp.socket_path,
                     resp.pid,
@@ -1361,7 +1436,7 @@ async fn run_on_ui(
                 );
             }
         }
-        Cmd::Wait(args) => return wait::run(ui, args, tab_env, json).await,
+        Cmd::Wait(args) => return wait::run(ui, &args, tab_env, json).await,
         Cmd::Events { tab } => return events::run(ui, tab).await,
         Cmd::Tab(TabCmd::Focus { tab }) => {
             let tab_id = require_tab(
@@ -1378,9 +1453,9 @@ async fn run_on_ui(
                 print_json(&resp)?;
             } else {
                 for project in resp.projects {
-                    println!("project {} — {}", project.id, project.name);
+                    outln!("project {} — {}", project.id, project.name);
                     for tab in project.tabs {
-                        println!(
+                        outln!(
                             "  tab {} [{}] {} cwd={}",
                             tab.id,
                             format_state(tab.state),
@@ -1421,7 +1496,7 @@ async fn run_on_ui(
                 print_json(&resp)?;
             } else {
                 for p in resp.projects {
-                    println!(
+                    outln!(
                         "project {} — {}  cwd={}  tabs={}",
                         p.id,
                         p.name,
@@ -1438,9 +1513,10 @@ async fn run_on_ui(
             if json {
                 print_json(&resp)?;
             } else {
-                println!(
+                outln!(
                     "created project {} — {}",
-                    resp.project.id, resp.project.name
+                    resp.project.id,
+                    resp.project.name
                 );
             }
         }
@@ -1504,10 +1580,12 @@ async fn run_on_ui(
             focus,
             no_activate,
             hold,
+            shell,
             cwd_from_tab,
             here,
             argv,
         }) => {
+            let argv = wrapped_argv(argv, hold, shell)?;
             // `--here` before anything is dialled, same as a mutating
             // verb's `--tab`/`ROOST_TAB_ID` refusal: it is a pure check
             // over the target selector and the process environment.
@@ -1515,15 +1593,6 @@ async fn run_on_ui(
                 Some(here_tab(ui, tab_env).await?)
             } else {
                 cwd_from_tab
-            };
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-            // `--hold` wraps the command so a fresh interactive shell takes
-            // over when it exits (tab persists). Without it, the argv runs
-            // directly and the tab closes on exit. Empty argv ⇒ default shell.
-            let argv = if hold && !argv.is_empty() {
-                held_argv(&shell, &argv)
-            } else {
-                argv
             };
             let resp = open_tab(
                 ui,
@@ -1578,7 +1647,7 @@ async fn run_on_ui(
             } else {
                 // Print just the new tab id (matches the documented
                 // contract; script-friendly for `id=$(roostctl tab open …)`).
-                println!("{new_id}");
+                outln!("{new_id}");
             }
         }
         Cmd::Open {
@@ -1588,8 +1657,10 @@ async fn run_on_ui(
             focus,
             no_activate,
             hold,
+            shell,
             argv,
         } => {
+            let argv = wrapped_argv(argv, hold, shell)?;
             let identity = identify(ui.client().await?).await?;
             if identity.local_backend_switch.is_some() {
                 return Err(CliError::Server {
@@ -1607,15 +1678,6 @@ async fn run_on_ui(
                     },
                 )
                 .await?;
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-            // Same `--hold` composition `tab open --hold` uses — see its
-            // handler above; not duplicated as a shared helper because
-            // this is the entire use of the local `argv` binding here.
-            let argv = if hold && !argv.is_empty() {
-                held_argv(&shell, &argv)
-            } else {
-                argv
-            };
             let opened = open_tab(
                 ui,
                 TabOpenParams {
@@ -1701,7 +1763,7 @@ async fn run_on_ui(
             if json {
                 print_json(&result)?;
             } else {
-                println!("{}", result.pasted);
+                outln!("{}", result.pasted);
             }
         }
         Cmd::Tab(TabCmd::Resize { tab, cols, rows }) => {
@@ -1728,10 +1790,10 @@ async fn run_on_ui(
                 // is empty when `--scrollback` is omitted, so this is
                 // byte-identical to the pre-flag output.
                 for line in &result.scrollback_text {
-                    println!("{line}");
+                    outln!("{line}");
                 }
                 for line in &result.rows_text {
-                    println!("{line}");
+                    outln!("{line}");
                 }
             }
         }
@@ -1747,7 +1809,7 @@ async fn run_on_ui(
             if json {
                 print_json(&result)?;
             } else if let Ok(grid) = serde_json::from_value::<TabTakeSizeResult>(result) {
-                println!("{}x{}", grid.cols, grid.rows);
+                outln!("{}x{}", grid.cols, grid.rows);
             }
         }
         Cmd::Tab(TabCmd::Memory { tab }) => {
@@ -1760,9 +1822,9 @@ async fn run_on_ui(
             if json {
                 print_json(&result)?;
             } else {
-                println!("{}", memory_line("terminal", &result.terminal));
+                outln!("{}", memory_line("terminal", &result.terminal));
                 if let Some(mirror) = &result.mirror {
-                    println!("{}", memory_line("mirror", mirror));
+                    outln!("{}", memory_line("mirror", mirror));
                 }
             }
         }
@@ -1820,9 +1882,9 @@ async fn run_on_ui(
             if json {
                 print_json(&resp)?;
             } else if resp.accepted {
-                println!("{}", report::accepted_line(tab_id, &resp.tab));
+                outln!("{}", report::accepted_line(tab_id, &resp.tab));
             } else {
-                println!("{}", report::not_accepted_line(tab_id, &resp.tab));
+                outln!("{}", report::not_accepted_line(tab_id, &resp.tab));
             }
         }
         Cmd::Screenshot { out, scale } => {
@@ -1854,15 +1916,7 @@ async fn run_on_ui(
                         );
                     }
                 }
-                None => {
-                    // Raw PNG to stdout — never `println!`, which would
-                    // append a newline and corrupt the binary stream.
-                    let mut stdout = std::io::stdout().lock();
-                    stdout
-                        .write_all(&resp.png)
-                        .and_then(|()| stdout.flush())
-                        .map_err(|e| CliError::Failed(format!("write the PNG to stdout: {e}")))?;
-                }
+                None => stdout::write(&resp.png),
             }
         }
         Cmd::RenderStats { reset } => {
@@ -1880,30 +1934,30 @@ async fn run_on_ui(
                     "-".to_string()
                 }
             };
-            println!("refresh_calls    {}", stats.refresh_calls);
-            println!("refresh_nanos    {}", stats.refresh_nanos);
-            println!("rows_rebuilt     {}", stats.rows_rebuilt);
-            println!("cells_walked     {}", stats.cells_walked);
-            println!("draw_calls       {}", stats.draw_calls);
-            println!("draw_nanos       {}", stats.draw_nanos);
-            println!("fill_text_calls  {}", stats.fill_text_calls);
-            println!("view_calls       {}", stats.view_calls);
-            println!("view_nanos       {}", stats.view_nanos);
-            println!("elide_calls      {}", stats.elide_calls);
-            println!("elide_nanos      {}", stats.elide_nanos);
-            println!(
+            outln!("refresh_calls    {}", stats.refresh_calls);
+            outln!("refresh_nanos    {}", stats.refresh_nanos);
+            outln!("rows_rebuilt     {}", stats.rows_rebuilt);
+            outln!("cells_walked     {}", stats.cells_walked);
+            outln!("draw_calls       {}", stats.draw_calls);
+            outln!("draw_nanos       {}", stats.draw_nanos);
+            outln!("fill_text_calls  {}", stats.fill_text_calls);
+            outln!("view_calls       {}", stats.view_calls);
+            outln!("view_nanos       {}", stats.view_nanos);
+            outln!("elide_calls      {}", stats.elide_calls);
+            outln!("elide_nanos      {}", stats.elide_nanos);
+            outln!(
                 "ns_per_refresh   {}",
                 per(stats.refresh_nanos, stats.refresh_calls)
             );
-            println!(
+            outln!(
                 "ns_per_draw      {}",
                 per(stats.draw_nanos, stats.draw_calls)
             );
-            println!(
+            outln!(
                 "us_per_view      {}",
                 per(stats.view_nanos / 1_000, stats.view_calls)
             );
-            println!(
+            outln!(
                 "ns_per_elide     {}",
                 per(stats.elide_nanos, stats.elide_calls)
             );
@@ -1965,7 +2019,7 @@ async fn run_on_ui(
             if json {
                 print_json(&result)?;
             } else if let Some(id) = &result.selected_id {
-                println!("{id}");
+                outln!("{id}");
             }
             // Dismissed → print nothing; exit 0 either way.
         }
@@ -1979,7 +2033,7 @@ async fn run_on_ui(
         Cmd::ClaudeHook { .. }
         | Cmd::AgentHook { .. }
         | Cmd::Claude(_)
-        | Cmd::Skill
+        | Cmd::Skill { .. }
         | Cmd::Schema
         | Cmd::Doctor { .. }
         | Cmd::Session(_)
@@ -1988,20 +2042,87 @@ async fn run_on_ui(
     Ok(0)
 }
 
-/// `skill`'s output. A reader that hung up (`roostctl skill | head`) got
-/// what it wanted, so that is success, as it is for `events`.
-fn write_skill(out: &mut impl Write, json: bool) -> Result<i32, CliError> {
+const UNKNOWN_SKILL_VERB: &str =
+    "unknown `skill` subcommand; `roostctl skill show` prints the skill and \
+     `roostctl skill install` installs it";
+
+fn run_skill(cmd: Option<SkillCmd>, json: bool) -> Result<i32, CliError> {
+    match cmd {
+        None if json => Err(CliError::Usage(
+            "bare `skill` prints help, which has no JSON form; `roostctl skill show --json` \
+             prints the skill"
+                .into(),
+        )),
+        None => print_skill_help(),
+        Some(SkillCmd::Show { reference }) => {
+            let (topic, content) = skill_document(reference.as_deref())?;
+            write_skill(&mut std::io::stdout().lock(), json, topic, content)
+        }
+        Some(SkillCmd::Install(args)) => skill_install::run(&args, json),
+        // External, so the word is never echoed back: an agent that
+        // guesses a verb gets one fixed answer.
+        Some(SkillCmd::Unknown(words)) => {
+            let json = json
+                || words
+                    .iter()
+                    .take_while(|word| *word != "--")
+                    .any(|word| word == "--json");
+            Ok(report(&CliError::Usage(UNKNOWN_SKILL_VERB.into()), json))
+        }
+    }
+}
+
+fn print_skill_help() -> Result<i32, CliError> {
+    use clap::CommandFactory;
+    let Err(help) = Args::command().try_get_matches_from(["roostctl", "skill", "--help"]) else {
+        return Err(CliError::Failed("clap printed no help for `skill`".into()));
+    };
+    match help.print() {
+        Ok(()) => Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
+        Err(e) => Err(CliError::Failed(format!("write the help: {e}"))),
+    }
+}
+
+/// The file `skill show [reference]` prints, and its `topic`.
+fn skill_document(reference: Option<&str>) -> Result<(&'static str, &'static str), CliError> {
+    use roost_agent_install::skill_files;
+    let Some(name) = reference else {
+        return Ok((skill_files::SKILL_NAME, skill_files::skill_md()));
+    };
+    if let Some((stem, _, text)) = skill_files::references().find(|(stem, _, _)| *stem == name) {
+        return Ok((stem, text));
+    }
+    let names: Vec<&str> = skill_files::references().map(|(stem, _, _)| stem).collect();
+    Err(CliError::Usage(if names.is_empty() {
+        "no such skill reference: this skill has none; `roostctl skill show` prints SKILL.md".into()
+    } else {
+        format!(
+            "no such skill reference; `roostctl skill show` takes one of: {}",
+            names.join(", ")
+        )
+    }))
+}
+
+/// `skill show`'s output. A reader that hung up (`roostctl skill show |
+/// head`) got what it wanted, so that is success, as it is for `events`.
+fn write_skill(
+    out: &mut impl Write,
+    json: bool,
+    topic: &str,
+    content: &str,
+) -> Result<i32, CliError> {
     let body = if json {
         let value = serde_json::json!({
-            "topic": "roost",
+            "topic": topic,
             "format": "markdown",
-            "content": SKILL,
+            "content": content,
         });
         serde_json::to_string_pretty(&value)
             .map_err(|e| CliError::Failed(format!("encode the skill as JSON: {e}")))?
             + "\n"
     } else {
-        SKILL.to_string()
+        content.to_string()
     };
     match out.write_all(body.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => Ok(0),
@@ -2025,7 +2146,7 @@ fn write_schema(out: &mut impl Write) -> Result<i32, CliError> {
 fn print_json<T: Serialize + ?Sized>(value: &T) -> Result<(), CliError> {
     let body = serde_json::to_string_pretty(value)
         .map_err(|e| CliError::Failed(format!("encode the result as JSON: {e}")))?;
-    println!("{body}");
+    outln!("{body}");
     Ok(())
 }
 
@@ -2089,10 +2210,10 @@ fn print_palette(state: &PaletteStateResult, json: bool) -> Result<(), CliError>
         return print_json(state);
     }
     if !state.open {
-        println!("palette: closed");
+        outln!("palette: closed");
         return Ok(());
     }
-    println!(
+    outln!(
         "palette: {} (query {:?}, {} rows)",
         state.frame.as_deref().unwrap_or("?"),
         state.query,
@@ -2105,8 +2226,8 @@ fn print_palette(state: &PaletteStateResult, json: bool) -> Result<(), CliError>
             ' '
         };
         match &item.subtitle {
-            Some(sub) => println!("{marker} {:<24} {}  — {}", item.id, item.title, sub),
-            None => println!("{marker} {:<24} {}", item.id, item.title),
+            Some(sub) => outln!("{marker} {:<24} {}  — {}", item.id, item.title, sub),
+            None => outln!("{marker} {:<24} {}", item.id, item.title),
         }
     }
     Ok(())
@@ -2931,6 +3052,153 @@ fn millis(span: std::time::Duration) -> u64 {
     u64::try_from(span.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// The shells `--shell` knows how to hand a command to, as the error
+/// that refuses any other one names them.
+const SUPPORTED_SHELLS: &str = "sh, bash, zsh, dash, ksh and fish";
+
+/// What `tab open` and `open` run for `-- argv`, after `--hold` and
+/// `--shell`, with the caller's `$SHELL`.
+fn wrapped_argv(argv: Vec<String>, hold: bool, shell: bool) -> Result<Vec<String>, CliError> {
+    let shell_env = std::env::var_os("SHELL");
+    let launch = launch_argv(
+        argv,
+        hold,
+        shell,
+        shell_env.as_deref(),
+        cfg!(target_os = "macos"),
+    )?;
+    if launch.fell_back {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "roostctl: warning: $SHELL is unset or empty; using /bin/sh"
+        );
+    }
+    Ok(launch.argv)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Launch {
+    argv: Vec<String>,
+    /// `$SHELL` was unset or empty and the wrapper is `/bin/sh`.
+    fell_back: bool,
+}
+
+fn launch_argv(
+    argv: Vec<String>,
+    hold: bool,
+    shell: bool,
+    shell_env: Option<&std::ffi::OsStr>,
+    is_macos: bool,
+) -> Result<Launch, CliError> {
+    if shell {
+        match argv.first() {
+            None => {
+                return Err(CliError::Usage(
+                    "`--shell` needs a command after `--`; a tab with no command already runs \
+                     your shell"
+                        .into(),
+                ))
+            }
+            Some(program) if program.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "`--shell` runs a program, and `{program}` would be read as an option"
+                )))
+            }
+            Some(_) => {}
+        }
+    }
+    if argv.is_empty() || !(hold || shell) {
+        return Ok(Launch {
+            argv,
+            fell_back: false,
+        });
+    }
+    let (user_shell, fell_back) = match shell_env {
+        None => ("/bin/sh", true),
+        Some(value) if value.is_empty() => ("/bin/sh", true),
+        Some(value) => match value.to_str() {
+            Some(value) => (value, false),
+            None => {
+                return Err(CliError::Usage(format!(
+                    "$SHELL is not valid UTF-8: {}",
+                    value.to_string_lossy()
+                )))
+            }
+        },
+    };
+    let argv = if shell {
+        shell_argv(user_shell, &argv, hold, is_macos)?
+    } else {
+        held_argv(user_shell, &argv)
+    };
+    Ok(Launch { argv, fell_back })
+}
+
+/// `--shell --hold`'s script, run with `$0` the user's shell and the
+/// command as `$@`. `set +e` keeps a startup file's `errexit` from ending
+/// the shell when the command fails. `trap : INT` keeps a Ctrl-C that ends
+/// the command from ending the shell too, which bash and zsh otherwise do,
+/// closing the tab; a trapped signal, unlike an ignored one, is back at
+/// its default in the command.
+const SHELL_HOLD_SCRIPT: &str = r#"set +e; trap : INT; "$@"; trap - INT; exec "$0" -i"#;
+
+/// `argv` run through the user's interactive shell, which reads its
+/// startup files first, with the flags a default tab's shell gets (`-l`
+/// too on macOS, where a tab is a login shell). The command reaches the
+/// shell as positional arguments, never spliced into the script, so it
+/// needs no quoting. Without `hold` the command `exec`s over the shell;
+/// with it, the shell runs the command and then `exec`s a fresh
+/// interactive shell.
+///
+/// fish has no `$0` slot: everything after its `-c` script is `$argv`,
+/// and the `--` keeps fish's own option parser off the command's words.
+/// fish abandons its script when a Ctrl-C ends the command, with no
+/// `trap` to stop it, so its hold hands the command to `/bin/sh` once
+/// fish's startup files have set the environment.
+fn shell_argv(
+    shell: &str,
+    argv: &[String],
+    hold: bool,
+    is_macos: bool,
+) -> Result<Vec<String>, CliError> {
+    if !Path::new(shell).is_absolute() {
+        return Err(CliError::Usage(format!(
+            "`--shell` needs $SHELL to be an absolute path, and it is {shell}"
+        )));
+    }
+    let name = Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let posix = match name {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => true,
+        "fish" => false,
+        _ => {
+            return Err(CliError::Usage(format!(
+                "`--shell` supports {SUPPORTED_SHELLS}, and $SHELL is {shell}"
+            )))
+        }
+    };
+    let mut out = vec![shell.to_string()];
+    if is_macos {
+        out.push("-l".into());
+    }
+    out.extend(["-i".into(), "-c".into()]);
+    match (posix, hold) {
+        (true, false) => out.extend([r#"exec "$@""#.into(), shell.to_string()]),
+        (true, true) => out.extend([SHELL_HOLD_SCRIPT.into(), shell.to_string()]),
+        (false, false) => out.extend(["exec $argv".into(), "--".into()]),
+        (false, true) => out.extend([
+            "exec /bin/sh -c $argv[1] $argv[2..-1]".into(),
+            "--".into(),
+            SHELL_HOLD_SCRIPT.into(),
+            shell.to_string(),
+        ]),
+    }
+    out.extend(argv.iter().cloned());
+    Ok(out)
+}
+
 /// Wrap `argv` (a command) so the tab persists after it exits (hold=true):
 /// run the command, then `exec` a fresh interactive shell. Uses the
 /// positional-args trick — `"$@"` runs the command, `"$0"` is the shell —
@@ -3145,6 +3413,484 @@ mod tests {
                 "x",        // $3
             ]
         );
+    }
+
+    fn words(argv: &[&str]) -> Vec<String> {
+        argv.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    fn os(value: &str) -> Option<&std::ffi::OsStr> {
+        Some(std::ffi::OsStr::new(value))
+    }
+
+    fn shell_launch(shell: &str, hold: bool, is_macos: bool) -> Vec<String> {
+        launch_argv(
+            words(&["claude", "--name", "a b"]),
+            hold,
+            true,
+            os(shell),
+            is_macos,
+        )
+        .expect("a supported shell")
+        .argv
+    }
+
+    #[test]
+    fn shell_hands_a_posix_shell_the_command_as_positional_arguments() {
+        for shell in [
+            "/bin/sh",
+            "/bin/bash",
+            "/usr/bin/zsh",
+            "/bin/dash",
+            "/bin/ksh",
+        ] {
+            assert_eq!(
+                shell_launch(shell, false, false),
+                words(&[
+                    shell,
+                    "-i",
+                    "-c",
+                    r#"exec "$@""#,
+                    shell,
+                    "claude",
+                    "--name",
+                    "a b"
+                ]),
+                "{shell}, Linux"
+            );
+            assert_eq!(
+                shell_launch(shell, false, true),
+                words(&[
+                    shell,
+                    "-l",
+                    "-i",
+                    "-c",
+                    r#"exec "$@""#,
+                    shell,
+                    "claude",
+                    "--name",
+                    "a b"
+                ]),
+                "{shell}, macOS"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_with_hold_runs_the_command_then_execs_a_fresh_shell() {
+        let shell = "/bin/bash";
+        let script = r#"set +e; trap : INT; "$@"; trap - INT; exec "$0" -i"#;
+        assert_eq!(
+            shell_launch(shell, true, false),
+            words(&[shell, "-i", "-c", script, shell, "claude", "--name", "a b"])
+        );
+        assert_eq!(
+            shell_launch(shell, true, true),
+            words(&[shell, "-l", "-i", "-c", script, shell, "claude", "--name", "a b"])
+        );
+    }
+
+    /// The command's words follow `--` as fish's `$argv`; with `--hold`,
+    /// `$argv[1]` is `/bin/sh`'s hold script and `$argv[2..-1]` its `$0`
+    /// and the command.
+    #[test]
+    fn shell_hands_fish_the_command_as_argv() {
+        let fish = "/usr/local/bin/fish";
+        let script = r#"set +e; trap : INT; "$@"; trap - INT; exec "$0" -i"#;
+        let hold = "exec /bin/sh -c $argv[1] $argv[2..-1]";
+        assert_eq!(
+            shell_launch(fish, false, false),
+            words(&[
+                fish,
+                "-i",
+                "-c",
+                "exec $argv",
+                "--",
+                "claude",
+                "--name",
+                "a b"
+            ])
+        );
+        assert_eq!(
+            shell_launch(fish, false, true),
+            words(&[
+                fish,
+                "-l",
+                "-i",
+                "-c",
+                "exec $argv",
+                "--",
+                "claude",
+                "--name",
+                "a b"
+            ])
+        );
+        assert_eq!(
+            shell_launch(fish, true, false),
+            words(&[fish, "-i", "-c", hold, "--", script, fish, "claude", "--name", "a b"])
+        );
+        assert_eq!(
+            shell_launch(fish, true, true),
+            words(&[fish, "-l", "-i", "-c", hold, "--", script, fish, "claude", "--name", "a b"])
+        );
+    }
+
+    #[test]
+    fn shell_refuses_a_shell_it_cannot_hand_a_command_to() {
+        for shell in [
+            "/bin/csh",
+            "/bin/tcsh",
+            "/usr/bin/nu",
+            "/usr/bin/xonsh",
+            "/opt/bash5",
+        ] {
+            let error = launch_argv(words(&["x"]), false, true, os(shell), false)
+                .expect_err("an unsupported shell");
+            assert_eq!(error.exit_code(), 2, "{error:?}");
+            assert_eq!(
+                error.message(),
+                format!(
+                    "`--shell` supports sh, bash, zsh, dash, ksh and fish, and $SHELL is {shell}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn shell_refuses_a_relative_shell_path() {
+        for shell in ["bash", "bin/zsh", "./fish"] {
+            let error = launch_argv(words(&["x"]), true, true, os(shell), false)
+                .expect_err("a relative $SHELL");
+            assert_eq!(error.code(), "usage", "{error:?}");
+            assert!(error.message().contains("absolute path"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_shell_that_is_not_utf8_is_a_usage_error_not_an_unset_one() {
+        use std::os::unix::ffi::OsStrExt;
+        let shell = std::ffi::OsStr::from_bytes(b"/bin/\xffsh");
+        for (hold, through_shell) in [(false, true), (true, false), (true, true)] {
+            let error = launch_argv(words(&["x"]), hold, through_shell, Some(shell), false)
+                .expect_err("a non-UTF-8 $SHELL");
+            assert_eq!(error.code(), "usage", "{error:?}");
+            assert!(error.message().contains("not valid UTF-8"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn shell_refuses_a_program_that_reads_as_an_option() {
+        for shell in [
+            "/bin/bash",
+            "/bin/zsh",
+            "/bin/ksh",
+            "/bin/dash",
+            "/usr/bin/fish",
+        ] {
+            for hold in [false, true] {
+                let error = launch_argv(words(&["-c", "foo"]), hold, true, os(shell), false)
+                    .expect_err("a leading -");
+                assert_eq!(error.code(), "usage", "{shell}: {error:?}");
+                assert!(error.message().contains("`-c`"), "{error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shell_without_a_command_is_a_usage_error() {
+        let error =
+            launch_argv(Vec::new(), true, true, os("/bin/bash"), false).expect_err("no command");
+        assert_eq!(error.code(), "usage");
+        assert!(
+            error.message().contains("needs a command after `--`"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_unset_or_empty_shell_falls_back_to_bin_sh_and_says_so() {
+        for shell_env in [None, os("")] {
+            let shell = launch_argv(words(&["make"]), false, true, shell_env, false).unwrap();
+            assert!(shell.fell_back);
+            assert_eq!(
+                shell.argv,
+                words(&["/bin/sh", "-i", "-c", r#"exec "$@""#, "/bin/sh", "make"])
+            );
+            let hold = launch_argv(words(&["make"]), true, false, shell_env, false).unwrap();
+            assert!(hold.fell_back);
+            assert_eq!(hold.argv, held_argv("/bin/sh", &words(&["make"])));
+        }
+    }
+
+    #[test]
+    fn a_command_given_as_is_reads_no_shell() {
+        for (argv, hold) in [
+            (words(&["htop"]), false),
+            (Vec::new(), true),
+            (Vec::new(), false),
+        ] {
+            assert_eq!(
+                launch_argv(argv.clone(), hold, false, None, false),
+                Ok(Launch {
+                    argv,
+                    fell_back: false
+                })
+            );
+        }
+        assert_eq!(
+            launch_argv(words(&["make"]), true, false, os("/bin/zsh"), true)
+                .unwrap()
+                .argv,
+            held_argv("/bin/zsh", &words(&["make"]))
+        );
+    }
+
+    /// `--shell`'s argv run by real shells: a throwaway `HOME` whose
+    /// startup file (`.bashrc`, `.zshrc`, dash's `$ENV`, fish's
+    /// `config.fish`) is the only thing that puts `bin` on `PATH`, and a
+    /// probe in `bin` that records its arguments, NUL-terminated, then
+    /// exits 7. Every startup-file run and probe run appends a line to
+    /// `log`, so the order shows. A shell that is not installed is skipped;
+    /// fish is the one on `PATH`, or `$ROOST_TEST_FISH`. Linux's flags
+    /// everywhere: macOS's `-l` reads login files instead, and the argv
+    /// tests above pin it.
+    ///
+    /// Each shell starts in a session of its own through `setsid(1)` where
+    /// there is one: an interactive shell takes over its controlling
+    /// terminal, which would stop a suite run from a terminal with
+    /// SIGTTIN. Without `setsid(1)` (macOS) a shell is spawned directly,
+    /// so the cases run only when this process has no controlling
+    /// terminal (CI), and are skipped from a terminal.
+    mod through_a_real_shell {
+        use super::*;
+        use std::process::{Command, ExitStatus, Stdio};
+        use std::time::Instant;
+
+        const ARGS: [&str; 9] = [
+            "two words",
+            "it's",
+            r#"say "hi""#,
+            "$HOME",
+            r"back\slash",
+            "line\nbreak",
+            "*",
+            "",
+            "--version",
+        ];
+
+        const SETSID: &str = "/usr/bin/setsid";
+
+        struct World {
+            _scratch: tempfile::TempDir,
+            home: PathBuf,
+            log: PathBuf,
+            args: PathBuf,
+        }
+
+        impl World {
+            /// `errexit`: the POSIX startup files also `set -e`.
+            fn new(errexit: bool) -> Self {
+                let scratch = tempfile::tempdir().expect("scratch");
+                let root = scratch.path().to_path_buf();
+                let home = root.join("home");
+                let bin = root.join("bin");
+                let log = root.join("log");
+                let args = root.join("args");
+                let fish_config = home.join(".config").join("fish");
+                std::fs::create_dir_all(&fish_config).expect("home");
+                std::fs::create_dir_all(&bin).expect("bin");
+                let rc = format!(
+                    "{}PATH='{}':\"$PATH\"; export PATH\necho rc >> '{}'\n",
+                    if errexit { "set -e\n" } else { "" },
+                    bin.display(),
+                    log.display()
+                );
+                for name in [".bashrc", ".zshrc", ".shrc"] {
+                    std::fs::write(home.join(name), &rc).expect("startup file");
+                }
+                std::fs::write(
+                    fish_config.join("config.fish"),
+                    format!(
+                        "set -gx PATH '{}' $PATH\necho rc >> '{}'\n",
+                        bin.display(),
+                        log.display()
+                    ),
+                )
+                .expect("config.fish");
+                let probe = bin.join("roost-shell-probe");
+                std::fs::write(
+                    &probe,
+                    format!(
+                        "#!/bin/sh\necho probe >> '{}'\nprintf '%s\\0' \"$@\" > '{}'\nexit 7\n",
+                        log.display(),
+                        args.display()
+                    ),
+                )
+                .expect("probe");
+                let mut mode = std::fs::metadata(&probe).expect("probe").permissions();
+                std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+                std::fs::set_permissions(&probe, mode).expect("chmod");
+                World {
+                    _scratch: scratch,
+                    home,
+                    log,
+                    args,
+                }
+            }
+
+            fn run(&self, argv: &[String]) -> ExitStatus {
+                let mut command = if Path::new(SETSID).is_file() {
+                    let mut command = Command::new(SETSID);
+                    command.arg("--wait").args(argv);
+                    command
+                } else {
+                    let mut command = Command::new(&argv[0]);
+                    command.args(&argv[1..]);
+                    command
+                };
+                let mut child = command
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", &self.home)
+                    .env("ENV", self.home.join(".shrc"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn the shell");
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    if let Some(status) = child.try_wait().expect("poll the shell") {
+                        return status;
+                    }
+                    if Instant::now() > deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("{argv:?} still running after 30 s");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+
+            fn log(&self) -> String {
+                std::fs::read_to_string(&self.log).unwrap_or_default()
+            }
+
+            fn args(&self) -> Vec<String> {
+                let bytes = std::fs::read(&self.args).expect("the probe ran");
+                let text = String::from_utf8(bytes).expect("UTF-8 arguments");
+                let mut records: Vec<String> = text.split('\0').map(str::to_string).collect();
+                assert_eq!(
+                    records.pop().as_deref(),
+                    Some(""),
+                    "NUL-terminated: {text:?}"
+                );
+                records
+            }
+        }
+
+        fn installed(name: &str) -> Option<String> {
+            if name == "fish" {
+                if let Some(fish) = std::env::var_os("ROOST_TEST_FISH") {
+                    return Some(fish.to_string_lossy().into_owned());
+                }
+            }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            ["/bin", "/usr/bin"]
+                .iter()
+                .map(PathBuf::from)
+                .chain(std::env::split_paths(&path))
+                .map(|dir| dir.join(name))
+                .find(|path| path.is_absolute() && path.is_file())
+                .map(|path| path.display().to_string())
+        }
+
+        fn probe_argv(shell: &str, hold: bool) -> Vec<String> {
+            let mut argv = words(&["roost-shell-probe"]);
+            argv.extend(words(&ARGS));
+            launch_argv(argv, hold, true, os(shell), false)
+                .expect("a supported shell")
+                .argv
+        }
+
+        fn runs_the_command_found_through_the_startup_file(name: &str) {
+            let Some(shell) = installed(name) else {
+                eprintln!("skipped: no {name} installed");
+                return;
+            };
+            let world = World::new(false);
+            let status = world.run(&probe_argv(&shell, false));
+            assert_eq!(
+                world.log(),
+                "rc\nprobe\n",
+                "{name}: rc once, then the command"
+            );
+            assert_eq!(world.args(), words(&ARGS), "{name}");
+            assert_eq!(
+                status.code(),
+                Some(7),
+                "{name}: the command's own exit status"
+            );
+        }
+
+        fn with_hold_runs_the_command_then_a_fresh_interactive_shell(name: &str, errexit: bool) {
+            let Some(shell) = installed(name) else {
+                eprintln!("skipped: no {name} installed");
+                return;
+            };
+            let world = World::new(errexit);
+            world.run(&probe_argv(&shell, true));
+            assert_eq!(
+                world.log(),
+                "rc\nprobe\nrc\n",
+                "{name} (errexit {errexit}): the command ran despite exiting 7, then a new \
+                 interactive shell read its startup file (and stdin's EOF ended it)"
+            );
+            assert_eq!(world.args(), words(&ARGS), "{name}");
+        }
+
+        /// Why a real shell cannot run here without taking this process's
+        /// terminal: no `setsid(1)`, and a controlling terminal to take.
+        fn would_take_the_terminal() -> Option<&'static str> {
+            let terminal = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tty");
+            (!Path::new(SETSID).is_file() && terminal.is_ok())
+                .then_some("no setsid(1) to keep an interactive shell off this terminal")
+        }
+
+        fn every_case(name: &str) {
+            if let Some(why) = would_take_the_terminal() {
+                eprintln!("skipped: {why}");
+                return;
+            }
+            runs_the_command_found_through_the_startup_file(name);
+            with_hold_runs_the_command_then_a_fresh_interactive_shell(name, false);
+            if name != "fish" {
+                with_hold_runs_the_command_then_a_fresh_interactive_shell(name, true);
+            }
+        }
+
+        #[test]
+        fn bash() {
+            every_case("bash");
+        }
+
+        #[test]
+        fn zsh() {
+            every_case("zsh");
+        }
+
+        #[test]
+        fn dash() {
+            every_case("dash");
+        }
+
+        #[test]
+        fn fish() {
+            every_case("fish");
+        }
     }
 
     #[test]
@@ -3682,7 +4428,8 @@ mod tests {
         &["host", "connect", "--id", "a"],
         &["host", "disconnect", "--id", "a"],
         &["rpc", "tab.list"],
-        &["skill"],
+        &["skill", "show"],
+        &["skill", "install"],
         &["schema"],
         &["doctor"],
     ];
@@ -5670,6 +6417,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_hold_rewrites_argv_like_tab_open_does() {
+        let _env = TEST_ENV.lock().await;
         let ui = FakeUi::start("open-hold", answer_ensure_and_open);
         assert_eq!(
             run_argv_env(
@@ -5700,10 +6448,15 @@ mod tests {
         let argv: Vec<String> = serde_json::from_value(opened.1["argv"].clone()).unwrap();
         assert_eq!(
             argv,
-            held_argv(
-                &std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
-                &["make".to_string(), "test".to_string()]
+            launch_argv(
+                vec!["make".to_string(), "test".to_string()],
+                true,
+                false,
+                std::env::var_os("SHELL").as_deref(),
+                cfg!(target_os = "macos"),
             )
+            .unwrap()
+            .argv
         );
     }
 
@@ -5934,15 +6687,28 @@ mod tests {
         assert_eq!(with_tab, classified);
     }
 
-    // `roostctl skill` and the SKILL.md it embeds (plan 066 §3.3).
+    // `roostctl skill` and the skill files it embeds (plan 066 §3.3).
 
     /// The executable fence marker; a harness replays exactly these.
     const RECIPE_FENCE: &str = "```bash roost-recipe";
 
+    /// `SKILL.md`, the file every rule below reads.
+    fn skill_md() -> &'static str {
+        roost_agent_install::skill_files::skill_md()
+    }
+
+    /// Every Markdown file of the skill, by its path under `skills/roost/`.
+    fn skill_markdown() -> impl Iterator<Item = (&'static str, &'static str)> {
+        roost_agent_install::skill_files::SKILL_FILES
+            .iter()
+            .copied()
+            .filter(|(path, _)| path.ends_with(".md"))
+    }
+
     /// Each ` ```bash roost-recipe ` fence as its logical lines — a
-    /// trailing `\` joins the next line — with the SKILL.md line number
+    /// trailing `\` joins the next line — with the line number in `file`
     /// each starts on.
-    fn recipe_fences(doc: &str) -> Vec<Vec<(usize, String)>> {
+    fn recipe_fences(file: &str, doc: &str) -> Vec<Vec<(usize, String)>> {
         let mut fences = Vec::new();
         let mut open: Option<Vec<(usize, String)>> = None;
         let mut continued: Option<(usize, String)> = None;
@@ -5954,16 +6720,13 @@ mod tests {
                 } else {
                     assert!(
                         !(line.starts_with("```") && line.contains("roost-recipe")),
-                        "SKILL.md:{number}: a misspelt recipe fence would be skipped: {line}"
+                        "{file}:{number}: a misspelt recipe fence would be skipped: {line}"
                     );
                 }
                 continue;
             };
             if line.trim_end() == "```" {
-                assert!(
-                    continued.is_none(),
-                    "SKILL.md:{number}: a fence ends on `\\`"
-                );
+                assert!(continued.is_none(), "{file}:{number}: a fence ends on `\\`");
                 if let Some(fence) = open.take() {
                     fences.push(fence);
                 }
@@ -5981,7 +6744,7 @@ mod tests {
                 }
             }
         }
-        assert!(open.is_none(), "SKILL.md ends inside a recipe fence");
+        assert!(open.is_none(), "{file} ends inside a recipe fence");
         fences
     }
 
@@ -6161,35 +6924,107 @@ mod tests {
         assert!(roostctl_argvs("# roostctl identify").is_empty());
     }
 
-    /// Every `roostctl` in every executable fence parses through clap, so
-    /// a recipe pins its options and not only its verb names.
+    /// What makes a recipe line that clap accepts wrong to teach: the
+    /// `skill` group parses a bare call and any subcommand word, and
+    /// `wait` refuses combinations clap lets through.
+    fn recipe_refusal(args: &Args) -> Option<String> {
+        match &args.command {
+            Cmd::Skill { cmd: None } => {
+                Some("bare `skill` prints help; `skill show` prints the skill".into())
+            }
+            Cmd::Skill {
+                cmd: Some(SkillCmd::Unknown(_)),
+            } => Some("not a `skill` subcommand".into()),
+            Cmd::Wait(wait) => wait::check(wait)
+                .err()
+                .map(|refused| refused.message().to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_recipe_with_bare_or_unknown_skill_is_refused() {
+        for argv in [&["skill"][..], &["skill", "shwo"]] {
+            let args = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(recipe_refusal(&args).is_some(), "{argv:?}");
+        }
+        for argv in [&["skill", "show"][..], &["skill", "install"], &["identify"]] {
+            let args = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(recipe_refusal(&args), None, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_recipe_with_a_wait_run_would_refuse_is_refused() {
+        for argv in [
+            &["wait", "--tab", "7", "--gone", "--text", "x"][..],
+            &["wait", "--tab", "7,8", "--text", "x"],
+            &["wait", "--tab", "7,,8", "--state", "idle"],
+            &["wait", "--tab", "7"],
+        ] {
+            let args = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(recipe_refusal(&args).is_some(), "{argv:?}");
+        }
+        for argv in [
+            &[
+                "wait",
+                "--tab",
+                "7,8",
+                "--state",
+                "idle",
+                "--state",
+                "needs_input",
+                "--gone",
+            ][..],
+            &["wait", "--tab", "7", "--text", "x"],
+        ] {
+            let args = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(recipe_refusal(&args), None, "{argv:?}");
+        }
+    }
+
+    /// Every `roostctl` in every executable fence of every skill file
+    /// parses through clap, so a recipe pins its options and not only its
+    /// verb names.
     #[test]
     fn every_skill_recipe_parses_as_a_roostctl_command_line() {
-        let fences = recipe_fences(SKILL);
-        assert!(!fences.is_empty(), "SKILL.md has no `{RECIPE_FENCE}` fence");
-        for fence in &fences {
-            let mut invocations = 0;
-            for (number, line) in fence {
-                let argvs = roostctl_argvs(line);
-                if line.contains("roostctl") {
-                    assert!(
-                        !argvs.is_empty(),
-                        "SKILL.md:{number}: `{line}` names roostctl but runs none"
-                    );
-                }
-                for argv in argvs {
-                    invocations += 1;
-                    let full = std::iter::once("roostctl".to_string()).chain(argv.iter().cloned());
-                    if let Err(error) = Args::try_parse_from(full) {
-                        panic!("SKILL.md:{number}: `{line}` does not parse as {argv:?}:\n{error}");
+        assert!(
+            !recipe_fences("SKILL.md", skill_md()).is_empty(),
+            "SKILL.md has no `{RECIPE_FENCE}` fence"
+        );
+        for (file, doc) in skill_markdown() {
+            for fence in &recipe_fences(file, doc) {
+                let mut invocations = 0;
+                for (number, line) in fence {
+                    let argvs = roostctl_argvs(line);
+                    if line.contains("roostctl") {
+                        assert!(
+                            !argvs.is_empty(),
+                            "{file}:{number}: `{line}` names roostctl but runs none"
+                        );
+                    }
+                    for argv in argvs {
+                        invocations += 1;
+                        let full =
+                            std::iter::once("roostctl".to_string()).chain(argv.iter().cloned());
+                        match Args::try_parse_from(full) {
+                            Err(error) => panic!(
+                                "{file}:{number}: `{line}` does not parse as {argv:?}:\n{error}"
+                            ),
+                            Ok(args) => {
+                                if let Some(why) = recipe_refusal(&args) {
+                                    panic!("{file}:{number}: `{line}`: {why}");
+                                }
+                            }
+                        }
                     }
                 }
+                let first = fence.first().map_or(0, |(number, _)| *number);
+                assert!(
+                    invocations > 0,
+                    "the recipe fence at {file}:{first} runs no roostctl"
+                );
             }
-            let first = fence.first().map_or(0, |(number, _)| *number);
-            assert!(
-                invocations > 0,
-                "the recipe fence at SKILL.md:{first} runs no roostctl"
-            );
         }
     }
 
@@ -6197,7 +7032,9 @@ mod tests {
     /// [`MUTATING_TAB_VERBS`], so a verb added there must be named here.
     #[test]
     fn the_skill_tab_rule_names_every_mutating_verb() {
-        let (_, rules) = SKILL.split_once("\n## Rules\n").expect("a Rules section");
+        let (_, rules) = skill_md()
+            .split_once("\n## Rules\n")
+            .expect("a Rules section");
         let rules = rules.split("\n## ").next().unwrap_or(rules);
         let mut items: Vec<String> = Vec::new();
         let mut in_item = false;
@@ -6230,30 +7067,74 @@ mod tests {
         }
     }
 
-    /// AC3: what `skill` prints is the file the plugin installs, read from
-    /// disk rather than through the same `include_str!`.
+    /// AC3: what `skill show` prints is the file the plugin installs, read
+    /// from disk rather than through the same `include_str!`.
     #[test]
-    fn skill_prints_skill_md_byte_for_byte() {
+    fn skill_show_prints_skill_md_byte_for_byte() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/roost/SKILL.md");
         let on_disk = std::fs::read_to_string(&path).expect("skills/roost/SKILL.md");
+        let (topic, content) = skill_document(None).expect("SKILL.md");
 
         let mut printed = Vec::new();
-        assert_eq!(write_skill(&mut printed, false), Ok(0));
+        assert_eq!(write_skill(&mut printed, false, topic, content), Ok(0));
         assert!(
             printed == on_disk.as_bytes(),
-            "`roostctl skill` printed {} bytes, SKILL.md has {}",
+            "`roostctl skill show` printed {} bytes, SKILL.md has {}",
             printed.len(),
             on_disk.len()
         );
 
         let mut printed = Vec::new();
-        assert_eq!(write_skill(&mut printed, true), Ok(0));
+        assert_eq!(write_skill(&mut printed, true, topic, content), Ok(0));
         let envelope: serde_json::Value =
             serde_json::from_slice(&printed).expect("one JSON document");
         assert_eq!(
             envelope,
             serde_json::json!({"topic": "roost", "format": "markdown", "content": on_disk})
         );
+    }
+
+    /// Every reference file is reachable by its stem, and a name that is
+    /// not one is `usage` that does not echo it.
+    #[test]
+    fn skill_show_takes_each_reference_by_name_and_refuses_others() {
+        for (stem, path, text) in roost_agent_install::skill_files::references() {
+            assert_eq!(skill_document(Some(stem)), Ok((stem, text)), "{path}");
+        }
+        let error = skill_document(Some("no-such-ref")).expect_err("unknown");
+        assert_eq!(error.code(), "usage");
+        assert!(!error.message().contains("no-such-ref"), "{error:?}");
+        assert_eq!(skill_document(Some("SKILL")).map(|(t, _)| t).ok(), None);
+    }
+
+    /// Bare `skill` parses with no subcommand; with `--json` it is `usage`
+    /// naming `skill show --json`; an unknown word parses as `Unknown` and
+    /// is not in the message.
+    #[test]
+    fn bare_skill_is_help_and_an_unknown_verb_is_fixed_usage() {
+        let Args { command, json, .. } = parse(&["skill"]).expect("bare skill parses");
+        assert!(!json);
+        assert!(matches!(command, Cmd::Skill { cmd: None }), "{command:?}");
+
+        let error = run_skill(None, true).expect_err("--json alone");
+        assert_eq!(error.code(), "usage");
+        assert!(error.message().contains("skill show --json"), "{error:?}");
+
+        for argv in [
+            &["skill", "bogus"][..],
+            &["skill", "bogus", "--json"],
+            &["--json", "skill", "bogus"],
+        ] {
+            let Args { command, .. } = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let Cmd::Skill {
+                cmd: Some(SkillCmd::Unknown(words)),
+            } = command
+            else {
+                panic!("{argv:?} is not an unknown skill verb: {command:?}");
+            };
+            assert_eq!(words[0], "bogus");
+        }
+        assert!(!UNKNOWN_SKILL_VERB.contains("bogus"));
     }
 
     #[test]
@@ -6268,11 +7149,21 @@ mod tests {
             }
         }
         assert_eq!(
-            write_skill(&mut Refuses(std::io::ErrorKind::BrokenPipe), false),
+            write_skill(
+                &mut Refuses(std::io::ErrorKind::BrokenPipe),
+                false,
+                "roost",
+                "x"
+            ),
             Ok(0)
         );
-        let error = write_skill(&mut Refuses(std::io::ErrorKind::StorageFull), false)
-            .expect_err("a full disk is a failure");
+        let error = write_skill(
+            &mut Refuses(std::io::ErrorKind::StorageFull),
+            false,
+            "roost",
+            "x",
+        )
+        .expect_err("a full disk is a failure");
         assert_eq!(error.code(), "failed");
     }
 
@@ -6306,27 +7197,6 @@ mod tests {
         let error = write_schema(&mut Refuses(std::io::ErrorKind::StorageFull))
             .expect_err("a full disk is a failure");
         assert_eq!(error.code(), "failed");
-    }
-
-    #[test]
-    fn the_skill_frontmatter_names_roost_and_says_when_to_use_it() {
-        let rest = SKILL
-            .strip_prefix("---\n")
-            .expect("SKILL.md opens with frontmatter");
-        let (front, _) = rest.split_once("\n---\n").expect("the frontmatter closes");
-        let field = |key: &str| {
-            front
-                .lines()
-                .find_map(|line| line.strip_prefix(key)?.strip_prefix(": "))
-        };
-        assert_eq!(field("name"), Some("roost"));
-        let description = field("description").expect("a description");
-        // Quoted: it holds `: `, which bare YAML would read as a mapping.
-        let text = description
-            .strip_prefix('"')
-            .and_then(|d| d.strip_suffix('"'))
-            .unwrap_or_else(|| panic!("the description is not double-quoted: {description}"));
-        assert!(text.contains("Roost"), "{text}");
     }
 
     #[test]
