@@ -353,7 +353,7 @@ agent-integration = -opencode   # departures from the defaults, or off
 | absent or empty | **The defaults**: every agent on. A fresh install starts here. |
 | `name` | Turns that agent on. |
 | `-name` | Turns that agent off. |
-| `off` (also `false`, `no`, `none`) | Every agent off, as the whole value or as a token: `off, claude` is only Claude Code. |
+| `off` (also `false`, `no`, `none`) | Every agent off, as the whole value or as a token: `off, claude` switches on only Claude Code. Codex and Grok still report over OSC 7501 while off (below). |
 
 **Departures, not a list.** An agent the value doesn't name keeps its
 default, so an agent a later release adds is not switched off by a value
@@ -396,7 +396,7 @@ kept and warned about; `off`/`false`/`no` is off; the retired
 unanswered with a warning.
 
 **A host keeps its own keys.** A connecting client no longer changes
-them; run `roostctl agent set --local` on the host to change its
+them; run `roostctl agent set <list|off> --local` on the host to change its
 switches. See [Agent integration → Remote
 hosts](../guides/agents.md#remote-hosts).
 

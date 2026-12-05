@@ -32,7 +32,6 @@ use roost_agent::Agent;
 use roost_agent_install::tab_env::ClaudePolicy;
 use roost_agent_install::{
     owned_commands, Home as AgentHome, Status as AgentInstallStatus, TrustEntry,
-    ALL_AGENTS as ALL_INSTALL_AGENTS,
 };
 use roost_ipc::agent::{
     is_live, AgentLifecycle, DropReason, DroppedReports, OwnershipAction, ShellState,
@@ -214,6 +213,7 @@ const DOC_TARGETS: &[(&str, Doc)] = &[
         "agent.cursor.wired",
         doc!("guides/agents", "cursor-is-grok-build-now"),
     ),
+    ("agent.cursor.owning", doc!("guides/agents", "ownership")),
     (
         "session.old_path",
         doc!("reference/paths", "session-profile"),
@@ -3568,15 +3568,25 @@ fn no_file_detail(row: &AgentInstallStatus, policy: Option<&ClaudePolicy>) -> (S
 }
 
 /// A retired agent (DL-38): Roost connects it no more, so the only thing
-/// to say is whether Roost's old entries are still in its file. Cursor's
+/// to say is whether Roost's old entries are in its file now. Cursor's
 /// do not double anything — Grok Build, which `cursor-agent` now runs,
 /// runs none of them — but while one is there Grok asks for folder trust
-/// in every folder.
+/// in every folder. A file that could not be read is not called clean.
 fn retired_detail(row: &AgentInstallStatus) -> (Status, String) {
     let agent = row.agent.source();
     let delivery = crate::agent_install::delivery_phrase(roost_agent_install::Delivery::Retired);
-    let left = row.retired.as_ref().map_or(0, |r| r.leftovers.len());
-    if row.came_back || row.entries_on_disk || left > 0 {
+    if let Some(reason) = &row.skipped {
+        return (
+            Status::Warn,
+            format!(
+                "{delivery}; Roost could not read its hooks file ({}), so it cannot say \
+                 whether Roost's old entries are still there — repair the file, then run \
+                 `roostctl agent ensure`",
+                redact(&reason.to_string())
+            ),
+        );
+    }
+    if row.came_back || row.entries_on_disk {
         return (
             Status::Warn,
             format!(
@@ -3789,7 +3799,7 @@ fn agent_claude_legacy_settings_check(inputs: &Inputs) -> Check {
 
 fn agent_checks(inputs: &Inputs, tabs: Option<&TabListResult>, model: AgentModel) -> Vec<Check> {
     let mut out = vec![hook_binary_check(inputs)];
-    for agent in ALL_INSTALL_AGENTS {
+    for agent in roost_agent_install::every_agent() {
         out.push(agent_wired_check(inputs, agent));
         if agent == Agent::Codex {
             out.push(agent_codex_trust_check(inputs));
@@ -3798,9 +3808,6 @@ fn agent_checks(inputs: &Inputs, tabs: Option<&TabListResult>, model: AgentModel
         if agent == Agent::Claude {
             out.push(agent_claude_legacy_settings_check(inputs));
         }
-    }
-    for agent in roost_agent_install::RETIRED_AGENTS {
-        out.push(agent_wired_check(inputs, agent));
     }
     out
 }
@@ -4530,7 +4537,7 @@ mod tests {
     }
 
     /// The fixed inventory (§3.7): 31 checks + 8 observations.
-    const CHECK_COUNT: usize = 41;
+    const CHECK_COUNT: usize = 42;
 
     // ------------------------------------------------- applicability (AC 7)
 
@@ -6566,10 +6573,9 @@ mod tests {
     /// Every agent connected, trusted (codex), owning a tab of its own,
     /// a clean retired Cursor, and no legacy Claude leftovers — the one
     /// fixture where the whole `agents` section rolls up to `ok`. One tab
-    /// per connected agent, because ownership is one source per tab.
+    /// per agent, because ownership is one source per tab.
     fn agents_fully_wired() -> Inputs {
-        let tabs: Vec<Tab> = ALL_INSTALL_AGENTS
-            .iter()
+        let tabs: Vec<Tab> = roost_agent_install::every_agent()
             .enumerate()
             .map(|(i, agent)| Tab {
                 ownership: Some(Ownership {
@@ -7331,6 +7337,7 @@ mod tests {
             ("agent.opencode.wired", "OpenCode — wired"),
             ("agent.opencode.owning", "OpenCode — owning a tab"),
             ("agent.cursor.wired", "Cursor — retired"),
+            ("agent.cursor.owning", "Cursor — owning a tab"),
             ("session.old_path", "Session at an old path"),
             ("cli.on_path", "`roostctl` on PATH"),
         ];
@@ -7986,7 +7993,7 @@ mod tests {
             noticed: true,
         };
         let retired = find(
-            &evaluate(&row(false, Some(backed_up))),
+            &evaluate(&row(false, Some(backed_up.clone()))),
             "agent.cursor.wired",
         )
         .clone();
@@ -7996,6 +8003,41 @@ mod tests {
             "{}",
             retired.detail
         );
+
+        // A leftover the record still names, its entries since removed by
+        // hand, is clean: the warning follows the file, not the record.
+        let stale = roost_agent_install::retire::Retired {
+            leftovers: vec![roost_agent_install::retire::Leftover {
+                file: "/home/u/.cursor/hooks.json".into(),
+                event: Some("stop".into()),
+                reason: roost_agent_install::retire::LeftoverReason::Annotated,
+            }],
+            ..backed_up.clone()
+        };
+        let gone = find(&evaluate(&row(false, Some(stale))), "agent.cursor.wired").clone();
+        assert_eq!(gone.status, Some(Status::Ok), "{}", gone.detail);
+
+        let unreadable = Inputs {
+            agent_status: vec![AgentInstallStatus {
+                on: false,
+                ..make_agent_status(
+                    Agent::Cursor,
+                    true,
+                    false,
+                    None,
+                    false,
+                    Some(roost_agent_install::SkipReason::Unparseable {
+                        path: PathBuf::from("/home/u/.cursor/hooks.json"),
+                        detail: "expected value".into(),
+                    }),
+                    vec![],
+                )
+            }],
+            ..healthy()
+        };
+        let c = find(&evaluate(&unreadable), "agent.cursor.wired").clone();
+        assert_eq!(c.status, Some(Status::Warn), "{}", c.detail);
+        assert!(c.detail.contains("could not read"), "{}", c.detail);
 
         let left = find(&evaluate(&row(true, None)), "agent.cursor.wired").clone();
         assert_eq!(left.status, Some(Status::Warn), "{}", left.detail);

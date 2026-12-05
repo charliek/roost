@@ -246,7 +246,7 @@ pub(crate) fn retire_line(
             }
             if !retired.is_empty() {
                 clauses.push(format!(
-                    "{}'s CLI is Grok Build now, which reports on its own",
+                    "{}'s CLI updates to Grok Build, which reports on its own",
                     retired.join(" and ")
                 ));
             }
@@ -690,7 +690,7 @@ mod tests {
         let line = retire_line(&[Agent::Cursor], 0, None).unwrap();
         assert!(
             line.starts_with(
-                "Cursor's CLI is Grok Build now, which reports on its own. Roost removed the \
+                "Cursor's CLI updates to Grok Build, which reports on its own. Roost removed the \
                  entries"
             ),
             "{line}"
@@ -698,7 +698,7 @@ mod tests {
         let line = retire_line(&[Agent::Codex, Agent::Cursor], 0, None).unwrap();
         assert!(
             line.starts_with(
-                "Codex reports its status on its own, and Cursor's CLI is Grok Build now"
+                "Codex reports its status on its own, and Cursor's CLI updates to Grok Build"
             ),
             "{line}"
         );

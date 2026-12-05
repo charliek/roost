@@ -1072,6 +1072,7 @@ def test_the_test_mode_fence_refuses_without_the_override(tmp_path):
     assert not jail.record.exists(), "the refusal still wrote the state record"
     assert not (jail.agent_dirs["claude"] / "settings.json").exists()
     assert jail.read_key() == "claude", "the refusal still carried the key over"
+    assert jail.read_integration() is None, "the refusal still wrote the switches"
 
 
 # ---------------------------------------------------------------------------
@@ -1118,6 +1119,24 @@ def test_a_launch_writes_no_agent_file(short_root):
         jail.assert_no_agent_file()
 
 
+def test_a_fenced_launch_leaves_an_old_entry_in_place(short_root):
+    """The startup retire under `ROOST_TEST_MODE=1` alone is refused: an
+    entry an older Roost wrote stays, and neither key moves. Seeded, so a
+    retire that ignored the fence would have something to remove."""
+    jail = Jail(short_root, agent_hooks="cursor")
+    assert run_agent(jail, "install", "cursor").returncode == 0
+    hooks = jail.agent_dirs["cursor"] / "hooks.json"
+    before = hooks.read_bytes()
+
+    with jailed_ui(jail, force=False) as (proc, log):
+        wait_for_jailed_window(jail, proc, log)
+        wait_for_log_line(log, "agent retire finished", "the fenced retire to report")
+
+    assert hooks.read_bytes() == before, "the fenced retire changed Cursor's hooks file"
+    assert jail.read_key() == "cursor", "the fenced retire carried the key over"
+    assert jail.read_integration() is None, "the fenced retire wrote the switches"
+
+
 def test_the_startup_retire_announces_once(short_root):
     """An upgrade from a Roost that wired every agent by file: the first
     launch takes the entries out and says what replaced them, Cursor's
@@ -1147,7 +1166,7 @@ def test_the_startup_retire_announces_once(short_root):
 
     assert "OpenCode now connects" in retired, retired
     assert "Codex and Grok report their status on their own" in retired, retired
-    assert "Cursor's CLI is Grok Build now" in retired, retired
+    assert "Cursor's CLI updates to Grok Build" in retired, retired
     assert "roostctl agent status lists it" in retired, retired
     after = jail.read_record()
     for agent in ("codex", "grok", "opencode", "cursor"):

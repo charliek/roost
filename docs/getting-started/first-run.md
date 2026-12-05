@@ -61,7 +61,8 @@ plugin through each tab's environment, and Codex and Grok report their
 status to the terminal themselves, as do Antigravity (`agy`) and
 Cursor's CLI, which is Grok Build now. So no launch shows an agent
 card. Every agent can be switched off from **Agent Integration…** in
-the command palette (or, on Mac, the View menu). See [Agent integration → The Agent Integration
+the command palette (or, on Mac, the View menu), though a switched-off
+Codex or Grok still reports over OSC 7501. See [Agent integration → The Agent Integration
 card](../guides/agents.md#the-agent-integration-card).
 
 ## Persistence

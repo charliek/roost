@@ -177,8 +177,9 @@ UI edit rather than infer it from log lines.
 ## Permanent hook setup (Claude Code)
 
 Inside a Roost tab Claude Code needs nothing written: Roost hands it
-the `roost` plugin through the tab environment. To wire Claude Code's
-own settings anyway, for sessions outside Roost tabs:
+the `roost` plugin through the tab environment. To test the file path
+anyway (an entry reports only from inside a Roost tab, which exports
+the variables it needs, and there it doubles the plugin's events):
 
 ```bash
 roostctl agent install claude

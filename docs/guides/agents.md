@@ -17,7 +17,8 @@ them without editing their settings files**:
   ([Cursor is Grok Build now](#cursor-is-grok-build-now)).
 
 All of these are on by default, with no question asked, and each has an
-off switch ([The Agent Integration card](#the-agent-integration-card)).
+off switch ([The Agent Integration card](#the-agent-integration-card)),
+though a switched-off Codex or Grok still reports over OSC 7501.
 
 Upgrading from a release that wrote hook entries into the agents' files
 removes those entries once, automatically, keeping a backup, and only
@@ -378,14 +379,14 @@ doctor then report them as having come back after the retire.
 
 ```conf
 agent-integration = -opencode          # every default but OpenCode
-agent-integration = off, claude        # only Claude Code
+agent-integration = off, claude        # only Claude Code switched on
 agent-integration = off                # nothing
 ```
 
 The value records **departures from the defaults**, so an agent a later
 release adds takes its own default rather than being switched off by a
 list written before it existed. `-name` turns an agent off, a bare name
-turns it on, and `off` turns everything off (`off, claude` is only
+turns it on, and `off` turns everything off (`off, claude` switches on only
 Claude Code). A `cursor` left in the value changes nothing. See
 [`config.md`](../reference/config.md#agent-integration).
 
@@ -416,9 +417,10 @@ bare `set` works with nothing running. See
 [`cli.md`](../reference/cli.md#agent-subcommands).
 
 `agent install` still writes an agent's file entries when you ask for
-it by name, for an agent outside Roost tabs or the legacy Cursor CLI.
-Inside a Roost tab Claude Code then gets its hooks twice, from the file
-and from the plugin. `--all` means the agents Roost connects, not
+it by name: for the legacy Cursor CLI, or to test the file path. An
+entry reports only from inside a Roost tab, which exports
+`$ROOST_AGENT_HOOK`, `ROOST_SOCKET` and `ROOST_TAB_ID`; there, for any
+agent but the legacy Cursor CLI, it doubles what Roost already hears. `--all` means the agents Roost connects, not
 Cursor. `agent uninstall` removes any handler whose command is Roost's,
 the looser rule an explicit request may use; it leaves the switches
 alone. `--all` includes Cursor.
@@ -806,7 +808,8 @@ own switches, and nothing on a host needs a file written. An older
 client still sends `session.set_agent_hooks` after it connects; a
 current session answers it without writing anything
 ([`ipc.md`](../reference/ipc.md#sessionset_agent_hooks)). To change a
-host's switches, run `roostctl agent set --local` there, over SSH say.
+host's switches, run `roostctl agent set <list|off> --local` there,
+over SSH say.
 
 ## Security
 

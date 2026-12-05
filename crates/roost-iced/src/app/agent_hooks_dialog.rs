@@ -83,10 +83,10 @@ pub(crate) fn note(agent: Agent) -> &'static str {
         }
         Agent::Codex => "Built in. Codex reports its status to the terminal itself.",
         Agent::Grok => {
-            "Built in. Grok, and the cursor-agent that now runs it, reports its status to the \
-             terminal itself."
+            "Built in. Grok, and a cursor-agent updated to Grok Build, reports its status to \
+             the terminal itself."
         }
-        Agent::Cursor => "No longer connected: its CLI is Grok Build now.",
+        Agent::Cursor => "No longer connected: an updated cursor-agent is Grok Build.",
     }
 }
 

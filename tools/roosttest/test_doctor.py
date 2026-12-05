@@ -82,6 +82,7 @@ EXPECTED_CHECK_IDS = {
     "agent.opencode.wired",
     "agent.opencode.owning",
     "agent.cursor.wired",
+    "agent.cursor.owning",
     "session.old_path",
     "cli.on_path",
 }
@@ -653,11 +654,10 @@ def test_agents_section_reports_wiring_and_trust(tmp_path):
         if agent == "cursor":
             assert "no longer connected" in wired_check["detail"], wired_check
             assert wired_check["title"] == "Cursor — retired", wired_check
-            assert "agent.cursor.owning" not in checks, "a retired agent owns no tab"
         else:
             assert "nothing written" in wired_check["detail"], wired_check
-            owning_check = checks[f"agent.{agent}.owning"]
-            assert owning_check["status"] == "skipped", owning_check
+        owning_check = checks[f"agent.{agent}.owning"]
+        assert owning_check["status"] == "skipped", owning_check
     assert checks["agent.claude.legacy_settings"]["status"] == "ok", checks[
         "agent.claude.legacy_settings"
     ]

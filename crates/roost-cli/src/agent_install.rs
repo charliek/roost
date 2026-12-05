@@ -5,8 +5,7 @@
 //! Since DL-38 Roost connects no agent by a file, so nothing here wires
 //! on its own. `ensure` runs the once-per-version retire and nothing
 //! else; `set` writes the switches; `install` and `uninstall` are
-//! explicit, for an agent run outside Roost tabs or the legacy Cursor
-//! CLI. Every verb but a bare `set` works with nothing running.
+//! explicit, for the legacy Cursor CLI or to test the file path. Every verb but a bare `set` works with nothing running.
 //!
 //! **`set` without `--local` dials** ([`run_over_ipc`]): it puts
 //! `agent.set_hooks` to the running UI, which writes the same keys and
@@ -66,9 +65,10 @@ pub enum AgentCmd {
         local: bool,
     },
     /// Write one agent's hook entries into its own config file anyway:
-    /// for an agent run outside Roost tabs, or the legacy Cursor CLI
-    /// (`cursor-agent update --channel cursor`), which only a hooks file
-    /// reaches. Inside a Roost tab Claude Code then reports twice.
+    /// for the legacy Cursor CLI (`cursor-agent update --channel
+    /// cursor`), which only a hooks file reaches. An entry reports only
+    /// from inside a Roost tab, where for any other agent it doubles
+    /// what Roost already hears.
     Install {
         /// `claude`, `codex`, `grok`, `opencode`, or `cursor`.
         agent: Option<String>,
@@ -418,7 +418,7 @@ fn parse_set_spec(spec: &str) -> Result<Mode, String> {
     }
     if let Some(retired) = agents.iter().find(|agent| RETIRED_AGENTS.contains(agent)) {
         return Err(format!(
-            "{} is no longer connected: its CLI is Grok Build now, which Roost hears as \
+            "{} is no longer connected: its CLI updates to Grok Build, which Roost hears as \
              `grok` ({})",
             retired.source(),
             roost_agent_install::agent_names()
@@ -630,7 +630,7 @@ pub(crate) fn delivery_phrase(delivery: Delivery) -> &'static str {
     match delivery {
         Delivery::Env => "connected through the tab environment",
         Delivery::Osc7501 => "reports over OSC 7501",
-        Delivery::Retired => "no longer connected (its CLI is Grok Build now)",
+        Delivery::Retired => "no longer connected (its CLI updates to Grok Build)",
     }
 }
 
@@ -817,7 +817,7 @@ mod tests {
         };
         assert_eq!(
             status_line(&clean, false),
-            "present, no longer connected (its CLI is Grok Build now)"
+            "present, no longer connected (its CLI updates to Grok Build)"
         );
         assert!(status_line(&a_row(Agent::Cursor, false), false).ends_with("still in place"));
         assert_eq!(
