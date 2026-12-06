@@ -218,9 +218,13 @@ __roost_marks() {
 fi
 # C via PS0 needs bash >= 4.4; older bash (e.g. macOS /bin/bash 3.2)
 # silently ignores PS0, so only the D (command-end) mark fires there.
+# Terminate with BEL (\a) rather than ST (\e\\): bash decodes prompt
+# escapes before running promptvars expansion, so a trailing `\` from
+# `\e\\` escapes a following `$` (e.g. Starship's `${STARSHIP_START_TIME:...}`
+# in PS0), leaking text into command output.
 if _roost_feature marks && { [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] ||
   { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 4 ]; }; }; then
-  PS0='\e]133;C\e\\'"${PS0:-}"
+  PS0='\e]133;C\a'"${PS0:-}"
 fi
 
 if ! declare -F __roost_paths >/dev/null; then
