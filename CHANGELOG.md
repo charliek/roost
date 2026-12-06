@@ -9,6 +9,36 @@ builds the DMG + `.deb`s and publishes to the apt repo. Bump
 `[workspace.package].version` in `Cargo.toml` to match before tagging (the
 release workflow asserts they agree).
 
+## v0.2.1 — 2026-12-05
+
+_Arch Linux / Omarchy packaging, a bash `PS0` fix for Starship users, and
+retiring the legacy Cursor hooks integration._
+
+### Added
+
+- **Arch Linux `.pkg.tar.zst` packages** built alongside `.deb` for `x86_64`
+  and `aarch64`, verified in a clean `archlinux:latest` container and
+  published to `pkgs.stridelabs.ai` (#752).
+- **Antigravity (`agy`) process recognition** — maps `agy` to `antigravity`
+  for process-backed agent status alongside OSC 7501 (#750).
+
+### Changed
+
+- **Retire Cursor integration and stop writing agent hook files (DL-38).**
+  `cursor-agent` now ships Grok Build 2.x reporting natively over OSC 7501 as
+  `grok`. Roost removes the startup ensure, consent card, and automatic hook
+  wiring; `roostctl agent install cursor` remains as an explicit opt-in for
+  the legacy CLI (#750).
+
+### Fixed
+
+- **Bash `PS0` escaping with Starship.** Terminate Roost's `OSC 133;C` prefix
+  in `roost.bash` with BEL (`\a`) instead of ST (`\e\\`) so bash's second
+  `promptvars` pass does not escape leading `$` expansions in existing `PS0`
+  values (#751).
+- **Test stability:** fence focus check in blur-naming test and stop the fake
+  launcher with `SIGKILL` (#749).
+
 ## v0.2.0 — 2026-12-05
 
 _Running agents across tabs. One agent can now coordinate several others
