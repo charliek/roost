@@ -84,14 +84,15 @@ install -m 0755 "${ROOSTCTL_BIN}" "${REPO_ROOT}/dist/roostctl"
 install -m 0755 "${SESSION_BIN}"  "${REPO_ROOT}/dist/roost-session"
 
 echo "==> nfpm pkg (version=${ROOST_VERSION}, arch=${ROOST_ARCH})"
-# Clear prior .debs the way dist/ is cleared above. Repeated local builds at
+# Clear prior packages the way dist/ is cleared above. Repeated local builds at
 # different versions otherwise accumulate here, and every consumer
-# (resolve-one-deb.sh, and through it the smoke, closure and upload steps)
-# asserts exactly one match. Narrow on purpose — `rm -rf out` would also take
-# anything a developer happened to park in the directory.
+# (resolve-one-deb.sh, resolve-one-arch.sh, and through them the smoke, closure
+# and upload steps) asserts exactly one match. Narrow on purpose — `rm -rf out`
+# would also take anything a developer happened to park in the directory.
 mkdir -p "${REPO_ROOT}/out"
-rm -f "${REPO_ROOT}"/out/*.deb
+rm -f "${REPO_ROOT}"/out/*.deb "${REPO_ROOT}"/out/*.pkg.tar.zst
 nfpm pkg --packager deb --config "${REPO_ROOT}/packaging/nfpm.yaml" --target "${REPO_ROOT}/out/"
+nfpm pkg --packager archlinux --config "${REPO_ROOT}/packaging/nfpm.yaml" --target "${REPO_ROOT}/out/"
 
 echo "==> Built:"
-ls -1 "${REPO_ROOT}"/out/*.deb
+ls -1 "${REPO_ROOT}"/out/*.deb "${REPO_ROOT}"/out/*.pkg.tar.zst

@@ -90,6 +90,24 @@ recommends:
   - libvulkan1
   - mesa-vulkan-drivers
 
+overrides:
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs
+      - ttf-dejavu
+      - libxkbcommon
+      - libxkbcommon-x11
+      - wayland
+      - libx11
+      - libxcb
+      - libxcursor
+      - libxi
+      - libglvnd
+    recommends:
+      - noto-fonts-emoji
+      - vulkan-icd-loader
+
 contents:
   - src: ./dist/roost
     dst: /usr/bin/roost

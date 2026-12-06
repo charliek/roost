@@ -10,12 +10,13 @@ holds exactly one of each expected asset, each plausibly sized, and nothing
 else; otherwise prints one `::error::` line per problem and exits 1.
 `release.yml`'s `publish-release` runs it before the irreversible publish.
 
-The nine assets: the two `.deb`s, `Roost-<ver>.dmg`, and a standalone
-`roost-session` binary per published platform with its `.sha256` sidecar
-(the bootstrap install rung fetches those two directly —
-`crates/roost-ipc/src/bootstrap.rs`, `asset_name`/`checksum_name`).
+The eleven assets: the two `.deb`s, the two Arch `.pkg.tar.zst`s,
+`Roost-<ver>.dmg`, and a standalone `roost-session` binary per published
+platform with its `.sha256` sidecar (the bootstrap install rung fetches
+those two directly — `crates/roost-ipc/src/bootstrap.rs`,
+`asset_name`/`checksum_name`).
 
-Two size floors. The six binaries and packages must be at least 1 MiB:
+Two size floors. The eight binaries and packages must be at least 1 MiB:
 every one is multi-megabyte, and a truncated upload lands above zero, so
 "non-empty" would wave through exactly the corruption worth catching. A
 sidecar's floor is the smallest record its reader accepts — 64 hex digits,
@@ -52,9 +53,16 @@ def expected_assets(tag: str) -> dict[str, int]:
     # nfpm splits the version at the FIRST hyphen and rejoins with `~`
     # (0.1.0-rc-2 -> 0.1.0~rc-2), the same substitution the linux job makes.
     deb_ver = ver.replace("-", "~", 1)
+    # nfpm's archlinux packager strips the FIRST hyphen and rewrites any
+    # remaining hyphens in the prerelease to `_` (0.1.0-rc1 -> 0.1.0rc1,
+    # 1.2.3-rc-2 -> 1.2.3rc_2), then appends `-1-<arch>.pkg.tar.zst`.
+    base_ver, sep, pre = ver.partition("-")
+    arch_ver = f"{base_ver}{pre.replace('-', '_')}" if sep else base_ver
     artifacts = [
         f"roost_{deb_ver}_amd64.deb",
         f"roost_{deb_ver}_arm64.deb",
+        f"roost-{arch_ver}-1-x86_64.pkg.tar.zst",
+        f"roost-{arch_ver}-1-aarch64.pkg.tar.zst",
         f"Roost-{ver}.dmg",
         *(f"roost-session-{ver}-{platform}" for platform in SESSION_PLATFORMS),
     ]

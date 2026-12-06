@@ -196,8 +196,8 @@ jobs:
         # binary + its checksum sidecar (plan 039 §3.7) — the bootstrap
         # install rung fetches these directly, independent of the .deb.
         include:
-          - { runner: ubuntu-24.04,     arch: amd64, label: "Linux — Intel / AMD 64-bit (.deb)", session_label: "Linux session daemon — Intel / AMD 64-bit (standalone binary)", session_checksum_label: "Linux session daemon — Intel / AMD 64-bit (sha256)" }
-          - { runner: ubuntu-24.04-arm, arch: arm64, label: "Linux — ARM 64-bit (.deb)", session_label: "Linux session daemon — ARM 64-bit (standalone binary)", session_checksum_label: "Linux session daemon — ARM 64-bit (sha256)" }
+          - { runner: ubuntu-24.04,     arch: amd64, arch_arch: x86_64,  label: "Linux — Intel / AMD 64-bit (.deb)", arch_label: "Linux — Intel / AMD 64-bit (Arch .pkg.tar.zst)", session_label: "Linux session daemon — Intel / AMD 64-bit (standalone binary)", session_checksum_label: "Linux session daemon — Intel / AMD 64-bit (sha256)" }
+          - { runner: ubuntu-24.04-arm, arch: arm64, arch_arch: aarch64, label: "Linux — ARM 64-bit (.deb)", arch_label: "Linux — ARM 64-bit (Arch .pkg.tar.zst)", session_label: "Linux session daemon — ARM 64-bit (standalone binary)", session_checksum_label: "Linux session daemon — ARM 64-bit (sha256)" }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -326,6 +326,12 @@ jobs:
           deb="$(./linux/scripts/resolve-one-deb.sh out)"
           ./linux/scripts/verify-deb-closure.sh "${deb}"
 
+      - name: Verify the Arch package payload and dependency closure
+        run: |
+          set -euo pipefail
+          arch_pkg="$(./linux/scripts/resolve-one-arch.sh out --arch "${{ matrix.arch_arch }}")"
+          ./linux/scripts/verify-arch-closure.sh "${arch_pkg}"
+
       - name: Upload .deb to the Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -341,6 +347,16 @@ jobs:
           # instead of passing an unexpanded glob down to gh.
           deb="$(./linux/scripts/resolve-one-deb.sh out --arch "${ARCH}")"
           gh release upload "${GITHUB_REF_NAME}" "${deb}#${ASSET_LABEL}" --clobber
+
+      - name: Upload Arch .pkg.tar.zst to the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_LABEL: ${{ matrix.arch_label }}
+          ARCH_ARCH: ${{ matrix.arch_arch }}
+        run: |
+          set -euo pipefail
+          arch_pkg="$(./linux/scripts/resolve-one-arch.sh out --arch "${ARCH_ARCH}")"
+          gh release upload "${GITHUB_REF_NAME}" "${arch_pkg}#${ASSET_LABEL}" --clobber
 
       # Standalone roost-session artifact (plan 039 §3.7) — build-deb.sh
       # above already built it in the same cargo invocation as the .deb's
