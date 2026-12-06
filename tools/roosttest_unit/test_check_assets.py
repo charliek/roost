@@ -22,11 +22,16 @@ def load_tool():
     return mod
 
 
-def full_set(ver: str, deb_ver: str) -> list[tuple[str, int]]:
+def full_set(ver: str, deb_ver: str, arch_ver: str | None = None) -> list[tuple[str, int]]:
     """A complete draft, as GitHub stores the names."""
+    if arch_ver is None:
+        base, sep, pre = ver.partition("-")
+        arch_ver = f"{base}{pre.replace('-', '_')}" if sep else base
     assets = [
         (f"roost_{deb_ver}_amd64.deb", 9 * MIB),
         (f"roost_{deb_ver}_arm64.deb", 9 * MIB),
+        (f"roost-{arch_ver}-1-x86_64.pkg.tar.zst", 9 * MIB),
+        (f"roost-{arch_ver}-1-aarch64.pkg.tar.zst", 9 * MIB),
         (f"Roost-{ver}.dmg", 40 * MIB),
     ]
     for platform in ("linux-amd64", "linux-arm64", "darwin-arm64"):
@@ -61,12 +66,16 @@ class CheckAssetsTest(unittest.TestCase):
     def test_the_debian_tilde_replaces_only_the_first_hyphen(self):
         names = self.tool.expected_assets("v1.2.3-rc-2")
         self.assertIn("roost_1.2.3.rc-2_amd64.deb", names)
+        self.assertIn("roost-1.2.3rc_2-1-x86_64.pkg.tar.zst", names)
+        self.assertIn("roost-1.2.3rc_2-1-aarch64.pkg.tar.zst", names)
         self.assertIn("roost-session-1.2.3-rc-2-linux-amd64", names)
 
-    def test_exactly_nine_assets_and_no_iced_dmg(self):
+    def test_exactly_eleven_assets_and_no_iced_dmg(self):
         names = self.tool.expected_assets("v0.1.0")
-        self.assertEqual(len(names), 9)
+        self.assertEqual(len(names), 11)
         self.assertIn("Roost-0.1.0.dmg", names)
+        self.assertIn("roost-0.1.0-1-x86_64.pkg.tar.zst", names)
+        self.assertIn("roost-0.1.0-1-aarch64.pkg.tar.zst", names)
         self.assertFalse(any("Iced" in name for name in names), names)
 
     def test_a_missing_asset_fails_and_is_named(self):

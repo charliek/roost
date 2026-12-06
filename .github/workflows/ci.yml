@@ -2288,6 +2288,13 @@ jobs:
           deb="$(./linux/scripts/resolve-one-deb.sh out)"
           ./linux/scripts/verify-deb-closure.sh "${deb}"
 
+      - name: Verify the Arch package payload and dependency closure
+        if: needs.changes.outputs.deb == 'true'
+        run: |
+          set -euo pipefail
+          arch_pkg="$(./linux/scripts/resolve-one-arch.sh out --arch x86_64)"
+          ./linux/scripts/verify-arch-closure.sh "${arch_pkg}"
+
       - name: Collect Iced diagnostics
         if: always()
         shell: bash

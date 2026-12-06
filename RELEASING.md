@@ -26,7 +26,8 @@ That's it. Everything else is automatic.
    - `version-check` — tag matches `[workspace.package].version`
    - `ci-gate` — `ci-success` green on tagged commit
    - `create-release` — extract CHANGELOG section → `gh release create --draft`
-   - `linux` (amd64 + arm64 matrix) — build + upload `roost_X.Y.Z_<arch>.deb`,
+   - `linux` (amd64 + arm64 matrix) — build + upload `roost_X.Y.Z_<arch>.deb`
+     and `roost-X.Y.Z-1-<x86_64|aarch64>.pkg.tar.zst`,
      plus (unpacked from the same build, no second cargo invocation) a
      standalone `roost-session-X.Y.Z-linux-<arch>` binary and its
      `.sha256` checksum sidecar — the host-sessions bootstrap install rung
@@ -49,26 +50,28 @@ That's it. Everything else is automatic.
      first-launch note" step keeps the Gatekeeper bypass instructions on
      the Release body while the DMG is not notarized.
    - **`publish-release`** — runs `tools/release/check_assets.py` over the
-     draft's assets (both `.deb`s, the DMG, the three `roost-session`
-     standalone binaries and their three `.sha256` sidecars — nine assets,
-     one each, correctly named and sized, nothing else), then flips the
-     draft public. **This is the only irreversible step in the pipeline.**
+     draft's assets (both `.deb`s, both Arch `.pkg.tar.zst`s, the DMG, the
+     three `roost-session` standalone binaries and their three `.sha256`
+     sidecars — eleven assets, one each, correctly named and sized, nothing
+     else), then flips the draft public. **This is the only irreversible step in the pipeline.**
    - `appcast` — append the signed Sparkle entry to `docs/appcast.xml` and
      bot-push it to main. Runs after publish because the enclosure URL it
      writes is a public `/releases/download/` link.
    - `dispatch-apt-charliek` — fire a `repository_dispatch` at
-     `charliek/apt-charliek` so the .debs land on `apt.stridelabs.ai`.
+     `charliek/apt-charliek` so the `.deb`s land on `apt.stridelabs.ai` and
+     the Arch `.pkg.tar.zst`s land on `pkgs.stridelabs.ai`.
      Uses a release-bot App token scoped to `apt-charliek` (no
      per-pipeline PAT); the App must be installed on apt-charliek too.
 
 ## Draft-until-complete, and how to recover
 
 The Release is created as a **draft** and stays one until `publish-release`
-has seen all **nine** assets on it — an amd64 `.deb`, an arm64 `.deb`,
+has seen all **eleven** assets on it — an amd64 `.deb`, an arm64 `.deb`,
+an x86_64 `.pkg.tar.zst`, an aarch64 `.pkg.tar.zst`,
 `Roost-X.Y.Z.dmg`, a standalone `roost-session` binary per published
 platform (linux-amd64, linux-arm64, darwin-arm64), and that binary's
 `.sha256` checksum sidecar — each present exactly once, named for the tag,
-and plausibly sized, with nothing else on the draft. The six
+and plausibly sized, with nothing else on the draft. The eight
 binaries/packages need at least 1 MiB (a floor that catches truncated
 uploads plain non-emptiness would wave through); a sidecar's floor is the
 smallest `sha256sum` record its reader accepts (64 hex digits, a separator
