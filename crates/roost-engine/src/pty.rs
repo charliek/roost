@@ -4998,6 +4998,58 @@ mod tests {
     }
 
     #[test]
+    fn bash_ps0_does_not_escape_existing_dollar_expansion() {
+        let dir = tempfile::Builder::new()
+            .prefix("roost-shell-it-")
+            .tempdir_in("/tmp")
+            .expect("tempdir under /tmp");
+        let script = write_embedded(dir.path(), "roost.bash", ROOST_BASH);
+        // Starship (and similar prompts on bash >= 4.4) puts a `${...}`
+        // expansion at the start of PS0. Ending Roost's OSC 133;C prefix with
+        // ST (`\e\\`) leaves a trailing `\` after prompt-escape decoding that
+        // escapes the `$` during promptvars expansion, leaking literal text
+        // (`STARSHIP_START_TIME:0:0}`) before every command. BEL (`\a`) avoids
+        // the trailing backslash whether promptvars is on or off.
+        let body = r#"
+if ! { [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] ||
+  { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 4 ]; }; }; then
+  echo OLDBASH
+  exit 0
+fi
+STARSHIP_START_TIME=""
+PS0='${STARSHIP_START_TIME:$((STARSHIP_START_TIME=12345,0)):0}'
+source "$ROOST_SCRIPT"
+shopt -s promptvars
+exp_on="${PS0@P}"
+if [ "$exp_on" = $'\e]133;C\a' ]; then echo ON=OK; else printf 'ON=BAD:%q\n' "$exp_on"; fi
+shopt -u promptvars
+exp_off="${PS0@P}"
+if [ "$exp_off" = $'\e]133;C\a''${STARSHIP_START_TIME:$((STARSHIP_START_TIME=12345,0)):0}' ]; then
+  echo OFF=OK
+else
+  printf 'OFF=BAD:%q\n' "$exp_off"
+fi
+"#;
+        let Some(run) = run_bash(&script, body) else {
+            return;
+        };
+        if run.stdout.lines().any(|l| l == "OLDBASH") {
+            eprintln!("skipping bash PS0 expansion test: bash < 4.4");
+            return;
+        }
+        assert!(
+            run.stdout.lines().any(|l| l == "ON=OK"),
+            "PS0 expansion with promptvars on leaked or corrupted OSC 133;C:\n{}",
+            run.stdout
+        );
+        assert!(
+            run.stdout.lines().any(|l| l == "OFF=OK"),
+            "PS0 expansion with promptvars off produced unexpected bytes:\n{}",
+            run.stdout
+        );
+    }
+
+    #[test]
     fn zsh_user_function_survives_embedded_source() {
         let dir = tempfile::Builder::new()
             .prefix("roost-shell-it-")
