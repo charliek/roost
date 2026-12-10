@@ -69,7 +69,8 @@ Code draws with the terminal theme's own colors and follows it.
 
 Flutter is pinned in `mobile/.mise.toml` (3.47.8), and CI installs the same
 version from it. Run `mise install` from `mobile/` once, and again after the
-pin changes.
+pin changes; with mise activated in your shell (`mise activate`), `flutter`
+under `mobile/` is that version.
 
 ```bash
 make get                     # flutter pub get

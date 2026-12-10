@@ -1,6 +1,7 @@
 # Flutter for the mobile app, locally and in CI. `mise install` from mobile/
-# puts this version on PATH (with the repo root's Rust and Zig); the mobile
-# CI jobs install the same version through jdx/mise-action. Change it here
-# and nowhere else.
+# installs this version (with the repo root's Rust and Zig); with mise
+# activated in your shell it is the `flutter` on PATH under mobile/. The
+# mobile CI jobs install the same version through jdx/mise-action. Change it
+# here and nowhere else.
 [tools]
 flutter = "3.47.8"
