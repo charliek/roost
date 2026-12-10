@@ -67,10 +67,11 @@ Code draws with the terminal theme's own colors and follows it.
 
 ## Dev loop
 
-Flutter is pinned in `mobile/.mise.toml` (3.47.8), and CI installs the same
-version from it. Run `mise install` from `mobile/` once, and again after the
-pin changes; with mise activated in your shell (`mise activate`), `flutter`
-under `mobile/` is that version.
+Flutter is pinned in `mobile/.mise.toml`, and CI installs the same version
+from it. Run `mise install` from `mobile/` once, and again after the pin
+changes. With mise activated in your shell (for example
+`eval "$(mise activate zsh)"` in `~/.zshrc`), `flutter` under `mobile/` is that
+version; otherwise run `mise exec -- flutter ...`.
 
 ```bash
 make get                     # flutter pub get
