@@ -2593,7 +2593,12 @@ jobs:
         with:
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Rust and Zig from the root .mise.toml, Flutter from mobile/.mise.toml.
+      # A cache key of its own, so the jobs without Flutter don't restore it.
       - uses: jdx/mise-action@v4
+        with:
+          working_directory: mobile
+          cache_key_prefix: mise-v1-mobile
 
       # The bridge's codegen, pinned to the flutter_rust_bridge version in
       # crates/roost-mobile and mobile/pubspec.yaml. No prebuilt binary is
@@ -2635,13 +2640,6 @@ jobs:
       # lane stands on its own.
       - name: cargo clippy (roost-ssh, roost-mobile)
         run: cargo clippy -p roost-ssh -p roost-mobile --all-targets -- -D warnings
-
-      - uses: subosito/flutter-action@v2
-        with:
-          # Pinned exactly, never a drifting `channel: stable` alone.
-          flutter-version: 3.47.2
-          channel: stable
-          cache: true
 
       - name: Flutter format, analyze, test
         run: make -C mobile get check
@@ -2685,7 +2683,12 @@ jobs:
           target: aarch64-linux-android,x86_64-linux-android
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Rust and Zig from the root .mise.toml, Flutter from mobile/.mise.toml.
+      # A cache key of its own, so the jobs without Flutter don't restore it.
       - uses: jdx/mise-action@v4
+        with:
+          working_directory: mobile
+          cache_key_prefix: mise-v1-mobile
 
       # The runner image ships an Android SDK with licenses accepted; add
       # the pinned NDK to it. ANDROID_NDK_HOME is what android-env.sh and
@@ -2715,12 +2718,6 @@ jobs:
 
       - name: Build libghostty-vt for Android, cross-check the crates
         run: make mobile-android-check
-
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: 3.47.2
-          channel: stable
-          cache: true
 
       - name: Debug APK + 16 KB alignment
         run: make mobile-apk

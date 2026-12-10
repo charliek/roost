@@ -67,6 +67,10 @@ Code draws with the terminal theme's own colors and follows it.
 
 ## Dev loop
 
+Flutter is pinned in `mobile/.mise.toml` (3.47.8), and CI installs the same
+version from it. Run `mise install` from `mobile/` once, and again after the
+pin changes.
+
 ```bash
 make get                     # flutter pub get
 make run-linux               # the app with the Rust core (needs libghostty-vt built)
