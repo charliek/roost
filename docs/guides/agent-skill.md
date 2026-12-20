@@ -33,67 +33,84 @@ is written to `~/.claude`. The copy is the one built into this Roost, so
 it always matches the `roostctl` it drives. See [Agent
 integration](agents.md).
 
-**Outside Roost tabs, or for another agent**, `roostctl skill install`
-installs the skill for every harness at once, from the copy built into
-your `roostctl`:
+All three install routes use `skills/roost/`, including its
+`references/orchestrating-agents.md` file. Choose one installer per
+destination and use it for updates. The repository can be ahead of your
+installed Roost.
+
+### Install from the CLI
+
+Use the skill bundled with your version of `roostctl`. Installation and
+updates work offline, even when Roost is closed.
 
 ```bash
 roostctl skill install
 ```
 
-It writes `~/.agents/skills/roost/`, where Codex, Cursor, Antigravity
-and craze look for skills, and links `~/.claude/skills/roost` to it for
-Claude Code (`$CLAUDE_CONFIG_DIR/skills/roost` when you set that), so
-each agent finds one copy. The link is made only when Claude Code's
-directory already exists: on a machine without Claude Code the install
-creates nothing there and says so in a note. Run it again after
-installing Claude Code, or pass `--claude` to make the link anyway. It refuses to overwrite a directory or link it
-did not make unless you pass `--force`, and running it again is
-harmless: an unchanged copy is reported as `unchanged`. For
-one repository only, `roostctl skill install --project` writes
-`./.agents/skills/roost/` in the current directory instead (add
-`--claude` for a `./.claude/skills/roost` link too). Every flag and the
-JSON it prints are in the [CLI reference](../reference/cli.md#skill-install).
+The command writes `~/.agents/skills/roost/` for Codex, Cursor, Antigravity
+and Craze. It also creates a relative link at `~/.claude/skills/roost`
+(or `$CLAUDE_CONFIG_DIR/skills/roost`), creating missing directories even
+on a machine without Claude Code.
 
-**Pass `--no-claude` when Claude Code already has the skill from the
-Roost plugin**: the marketplace plugin below, or the plugin Roost hands
-its own tabs. Claude Code would otherwise list it twice, as `roost` and
-`roost:roost`. `skill install` checks for both and says so in a note,
-but it still makes the link; the note gives the `rm` that removes it.
+- **Already using the Roost plugin?** Pass `--no-claude` to avoid seeing
+  both `roost` and `roost:roost`. This leaves any existing link alone.
+  If the installer detects the plugin while managing the link, it prints
+  a note explaining how to remove the duplicate link.
+- **Installing for one project?** Run `roostctl skill install --project`
+  in that directory. It writes `./.agents/skills/roost/`. Add `--claude`
+  for a `./.claude/skills/roost` link there too.
 
-**After upgrading Roost, run the same `roostctl skill install` again**,
-with the flags you used the first time (and, for `--project`, from the
-same directory). The installed copy is a snapshot of the `roostctl` that
-wrote it and does not follow upgrades; the next run reports `updated`
-and replaces it.
+**After upgrading Roost, repeat the same command** with the same flags
+and, for a project, in the same directory. It reports `updated` when the
+version, files or link change and `unchanged` when they already match.
+If an older install skipped a missing Claude directory, the next default
+install adds the link. Pass `--no-claude` to keep the previous layout.
 
-Two other routes install the same skill from the repository's current
-copy, which can be newer than your `roostctl`; after upgrading Roost,
-update those too.
+The CLI refuses to replace a copy installed by another tool without
+`--force`. Back up local edits before switching installers. The
+[CLI reference](../reference/cli.md#skill-install) covers ownership,
+rollback, flags and JSON output.
 
-The general route ([`skills`](https://skills.sh)) installs into Claude
-Code, GitHub Copilot, OpenCode, and other agents:
+### Install with npx
+
+The [skills CLI](https://skills.sh) installs the repository's copy for
+the agents you select. Install it in your project with the first command.
+Run the second command from that project when you want to update it.
 
 ```bash
-npx skills add charliek/roost
+npx skills add charliek/roost --skill roost
+npx skills update roost --project
 ```
 
-For Claude Code, a native plugin is also available — it namespaces the
-skill as `roost:roost`:
+For a user install, add `-g` to the first command and use
+`npx skills update roost -g` to update it. The repository marks its
+platform testing skills as internal so only `roost` is offered by default.
+
+### Install the Claude Code plugin
+
+In Claude Code, install the marketplace plugin for the namespaced
+`roost:roost` skill.
 
 ```text
 /plugin marketplace add charliek/roost
 /plugin install roost@roost
 ```
 
+To refresh the marketplace and update the plugin, run these commands in
+a shell and restart Claude Code.
+
+```bash
+claude plugin marketplace update roost
+claude plugin update roost@roost
+```
+
 The marketplace plugin and the plugin Roost hands its tabs share the
 name `roost`, so inside a Roost tab Claude loads only one of them, and
 `claude plugin list` showing both `roost@roost` and `roost@inline` is
-normal. The two carry the same `SKILL.md`.
+normal. Both package `skills/roost/` from their respective versions.
 
-Either way, install Roost itself first (see the [repo
-README](https://github.com/charliek/roost#install)) — the skill is
-inert without a Roost to drive.
+To use the skill, [install Roost](https://github.com/charliek/roost#install)
+and start it before asking an agent to drive it.
 
 ## `roostctl skill show`
 

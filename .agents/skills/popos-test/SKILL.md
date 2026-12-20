@@ -1,5 +1,7 @@
 ---
 name: popos-test
+metadata:
+  internal: "true"
 description: Run roost's Linux iced tests locally on a native Pop!_OS COSMIC dev box (no VM). The native-Linux counterpart to the `linux-test` skill (which is for Macs via a shed VM). Use when on Linux and asked to run/verify the e2e-iced suite, the Wayland functional tier, or check which test tiers run locally vs. need CI/shed. Covers the apt deps, `make e2e-iced`/`e2e-iced-ci`, the weston headless tier, the seat0 caveat (the live COSMIC session owns input, so the cage+uinput real-input tier can't run locally), workspace isolation, and where logs live.
 ---
 
