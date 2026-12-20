@@ -39,39 +39,38 @@ for details.
 Coming from `Roost-Iced.app`? See
 [Roost-Iced.app users](docs/getting-started/installation.md#roost-icedapp-users).
 
-### Claude Code / agent skills
+### Agent skills
 
 Roost ships a skill that teaches your coding agent to drive a running Roost
-through `roostctl`: open a project tab running a command, send input, read a
-tab's screen, wait on its state, watch events, and notify you. It also has
-the procedure for one agent running several others in tabs and coordinating
-them ([Coordinating Agents](docs/guides/coordinating-agents.md)). Install Roost
-(above) first, since the skill drives it; then one command installs the skill
-for Codex, Cursor, Antigravity, craze and Claude Code alike, and
-`roostctl skill show` prints it. It needs `roostctl` on your `PATH`; on a
-Mac, `/Applications/Roost.app/Contents/Resources/bin/roostctl cli install`
-puts it there.
-The Claude Code link is made only where Claude Code's own directory
-(`~/.claude`) already exists; `--claude` makes it regardless:
+through `roostctl`. It covers opening tabs, sending input, reading the screen,
+waiting for state changes, watching events, sending notifications and
+[coordinating agents](docs/guides/coordinating-agents.md) in separate tabs.
+Install Roost first and put `roostctl` on your `PATH`. On macOS, run
+`/Applications/Roost.app/Contents/Resources/bin/roostctl cli install`.
+
+To install the skill bundled with Roost, run the following command once
+and repeat it after upgrades.
 
 ```bash
-roostctl skill install    # run it again after upgrading Roost
+roostctl skill install
 ```
 
-The [`skills`](https://skills.sh) route installs the repository's copy instead,
-into Claude Code, GitHub Copilot, OpenCode, and other agents:
+Codex, Cursor, Antigravity and Craze can read `~/.agents/skills/roost/`.
+The command also creates a relative link at `~/.claude/skills/roost`.
+Use `--no-claude` if Claude Code already gets the skill through a plugin.
+Use `--project` for just the current directory and add `--claude` to
+include the link there. To read the skill without installing it, run
+`roostctl skill show`.
 
-```bash
-npx skills add charliek/roost
-```
+To install from the repository instead, choose one of these routes.
 
-For Claude Code, a native plugin is also available (it namespaces the skill as
-`roost:roost`):
+- Run `npx skills add charliek/roost --skill roost` for the current project.
+  Add `-g` for a user install.
+- In Claude Code, run `/plugin marketplace add charliek/roost` followed by
+  `/plugin install roost@roost` for the namespaced `roost:roost` skill.
 
-```text
-/plugin marketplace add charliek/roost
-/plugin install roost@roost
-```
+See [Agent Skill](docs/guides/agent-skill.md#install) for updates and how
+to avoid duplicate entries.
 
 ## Build from source
 

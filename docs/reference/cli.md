@@ -1348,9 +1348,10 @@ skill to learn how to find one.
 roostctl skill                      # help, exit 0
 roostctl skill show                 # SKILL.md as markdown, on stdout
 roostctl skill show --json          # {"topic","format","content"}
-roostctl skill install              # ~/.agents/skills/roost + a link in ~/.claude/skills, if ~/.claude exists
+roostctl skill install              # ~/.agents/skills/roost + a link in ~/.claude/skills
 roostctl skill install --no-claude  # ~/.agents/skills/roost only
 roostctl skill install --project    # ./.agents/skills/roost only
+roostctl skill install --project --claude  # also link in ./.claude/skills
 ```
 
 Bare `roostctl skill` prints its help and exits 0. That is the one
@@ -1398,21 +1399,18 @@ always `./.claude`. A `$CLAUDE_CONFIG_DIR` that is set but not UTF-8 is
 not read it. It writes only when you run it; Roost never runs it for
 you.
 
-**In your home the link follows Claude Code.** When `<claude dir>` does
-not exist, the install makes no link and creates nothing there, since a
-`~/.claude` it made would read as Claude Code installed. The skill is
-still installed, `link` and `target` are absent, and `note` says so. Run
-the install again once Claude Code is installed, or pass `--claude` to
-make the link (and the directory) anyway. A failed install removes any
-Claude directory it created; an empty `~/.agents/skills/` it created is
-left, as that directory belongs to the convention.
+User installs create missing Claude directories by default. A Claude
+directory containing only this link to the shared skill does not count
+as an installed agent in `roostctl agent status`. A failed install
+removes the empty Claude directories it created and leaves the shared
+`~/.agents/skills/` directory in place.
 
 | Flag | Effect |
 |---|---|
-| *(none)* | User scope: `~/.agents/skills/roost/`, and the `<claude dir>/skills/roost` link when `<claude dir>` exists |
+| *(none)* | Write `~/.agents/skills/roost/` and link `<claude dir>/skills/roost` to it |
 | `--no-claude` | Write only `~/.agents/skills/roost/`; neither create nor touch the link |
 | `--project` | Project scope: `./.agents/skills/roost/` in the current directory, and no `./.claude/skills/roost` link |
-| `--claude` | Make the link, creating the Claude directory if it is missing: with `--project`, `./.claude/skills/roost`; in your home, `<claude dir>/skills/roost` even when Claude Code is not installed yet. Combined with `--no-claude` it is `usage` (exit 2) |
+| `--claude` | With `--project`, also link `./.claude/skills/roost`. This is already the default for user installs. Combining it with `--no-claude` exits 2 (`usage`) |
 | `--force` | Replace an unmanaged directory, a regular file or a foreign symlink at either destination. A symlink is replaced itself; what it points to is never deleted |
 | `--json` | Print the result as one JSON object on stdout, and a failure as the usual `{"error":{"code","message"}}` on stderr |
 
@@ -1468,10 +1466,10 @@ The marker is how a later run tells its own copy from yours:
 | `scope` | `user` or `project` |
 | `status` | `installed` (nothing was there), `updated` (a file, the marker or the link changed), or `unchanged` |
 | `dir` | The skill directory, absolute |
-| `link` | The `skills/roost` link in the Claude directory, absolute. Absent when no link is managed: `--no-claude`, `--project` without `--claude`, or a home where `<claude dir>` does not exist |
+| `link` | The `skills/roost` link in the Claude directory, absolute. Omitted with `--no-claude` or `--project` without `--claude` |
 | `target` | The link's stored target: relative for a link this command made, whatever it was for a link it kept. Absent with `link` |
 | `files` | The skill's files, relative to `dir`, not counting the marker |
-| `note` | Present only with something to say: that `<claude dir>` does not exist, so no link was made, and how to make it; that Claude Code already loads the skill from the Roost plugin as `roost:roost` (enabled in `<claude dir>/settings.json`, or handed to this tab through `CLAUDE_CODE_PLUGIN_DIRS`), so the link duplicates it, with the `rm` that removes it (no command is printed for a path that is not UTF-8); or where a previous copy could not be deleted |
+| `note` | Warns if `roost:roost` is already enabled through `<claude dir>/settings.json` or `CLAUDE_CODE_PLUGIN_DIRS`. Includes a command to remove the duplicate link when the path is UTF-8. Also reports the location of any previous copy that could not be deleted |
 
 A path that is not UTF-8 is printed with U+FFFD in place of the bytes
 that are not. Without `--json` it prints the status and the two paths,
@@ -1483,9 +1481,9 @@ and the note, if any, on stderr.
 | 1 | `failed`: a refusal (the message says what is there and to re-run with `--force`, or with `--no-claude` for overlapping destinations), `HOME` not an absolute path, a `CLAUDE_CONFIG_DIR` that is not UTF-8 (re-run with `--no-claude`), or a write that failed |
 | 2 | `usage`: `--claude` with `--no-claude`, or an unknown flag |
 
-**After upgrading Roost, run the same install again**: the same flags,
-and for `--project` from the same directory. The installed copy does
-not follow the binary; the run reports `updated` and replaces it.
+**After upgrading Roost, repeat the install** with the same flags and,
+for `--project`, from the same directory. An upgrade to the binary leaves
+the installed skill in place until you run this command again.
 Inside a Roost tab Claude Code needs none of this: its Roost plugin
 carries the skill, and the [Agent Skill](../guides/agent-skill.md)
 guide says when to pass `--no-claude`.
