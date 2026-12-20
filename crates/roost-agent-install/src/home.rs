@@ -12,6 +12,7 @@ use roost_agent::Agent;
 use roost_ui_model::config::ConfigLock;
 
 use crate::error::InstallError;
+use crate::skill_files::SKILL_NAME;
 
 /// The environment variable that relocates `agent`'s config directory,
 /// as that agent itself documents it. Cursor has none for hooks:
@@ -152,11 +153,29 @@ impl Home {
         }
     }
 
-    /// "Present" means the agent's config directory exists. Roost never
-    /// creates one: wiring an agent that is not installed would leave a
-    /// directory the user did not ask for.
+    /// The config directory normally signals presence. `roostctl skill
+    /// install` can create it solely to link the skill for Claude Code.
     pub fn is_present(&self, agent: Agent) -> bool {
-        self.agent_dir(agent).is_dir()
+        let dir = self.agent_dir(agent);
+        dir.is_dir() && !(agent == Agent::Claude && self.claude_has_only_skill_link())
+    }
+
+    fn claude_has_only_skill_link(&self) -> bool {
+        fn only_entry(dir: &Path, name: &str) -> bool {
+            let Ok(mut entries) = dir.read_dir() else {
+                return false;
+            };
+            matches!(entries.next(), Some(Ok(entry)) if entry.file_name() == name)
+                && entries.next().is_none()
+        }
+
+        let skills = self.claude.join("skills");
+        let link = skills.join(SKILL_NAME);
+        let skill = self.home.join(".agents/skills").join(SKILL_NAME);
+        only_entry(&self.claude, "skills")
+            && only_entry(&skills, SKILL_NAME)
+            && link.is_symlink()
+            && matches!((link.canonicalize(), skill.canonicalize()), (Ok(a), Ok(b)) if a == b)
     }
 
     /// Roost's own configuration directory — where the state record
@@ -295,11 +314,34 @@ mod tests {
     }
 
     #[test]
-    fn presence_is_the_directory_existing() {
+    fn an_empty_agent_directory_counts_as_present() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::rooted(dir.path());
         assert!(!home.is_present(Agent::Claude));
         std::fs::create_dir_all(home.agent_dir(Agent::Claude)).unwrap();
+        assert!(home.is_present(Agent::Claude));
+    }
+
+    #[test]
+    fn only_the_roost_link_is_ignored_in_a_relocated_claude_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home =
+            Home::rooted(dir.path()).with_agent_dir(Agent::Claude, dir.path().join("custom"));
+        let skills = home.agent_dir(Agent::Claude).join("skills");
+        let canonical = dir.path().join(".agents/skills/roost");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::create_dir_all(&canonical).unwrap();
+        let link = skills.join("roost");
+        symlink(&canonical, &link).unwrap();
+        assert!(!home.is_present(Agent::Claude));
+
+        std::fs::create_dir(skills.join("other")).unwrap();
+        assert!(home.is_present(Agent::Claude));
+        std::fs::remove_dir(skills.join("other")).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        symlink(dir.path(), &link).unwrap();
         assert!(home.is_present(Agent::Claude));
     }
 }

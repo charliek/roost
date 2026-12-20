@@ -126,7 +126,7 @@ impl InstallError {
 /// never a silence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
-    /// The agent's config directory does not exist.
+    /// No config directory, or just Roost's link. See [`crate::Home::is_present`].
     NotPresent,
     /// The resolved `agent-hooks` key does not name it. Nothing was
     /// touched — not wired, and (outside `reconcile`) not unwired either.

@@ -580,10 +580,9 @@ enum SkillCmd {
     /// Install the skill into `~/.agents/skills/roost/`, where Codex,
     /// Cursor, Antigravity and craze look, and link
     /// `~/.claude/skills/roost` (`$CLAUDE_CONFIG_DIR/skills/roost` when
-    /// that is set) to it for Claude Code. The link is made only when
-    /// that directory exists (the note says so otherwise); `--claude`
-    /// makes it anyway. Run the same command again after upgrading Roost:
-    /// the installed copy does not follow the binary.
+    /// that is set) to it for Claude Code. Creates missing directories.
+    /// Pass `--no-claude` to skip the link. Run the same command again
+    /// after upgrading Roost to refresh the installed copy.
     ///
     /// Refuses (exit 1) to replace anything it did not install unless
     /// `--force` is given, and never replaces a destination that is the

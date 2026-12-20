@@ -52,10 +52,8 @@ pub struct Args {
     /// `.claude` or `skills` directory.
     #[arg(long)]
     pub project: bool,
-    /// Also create the `.claude/skills/roost` link, and Claude Code's
-    /// directory with it if that is missing. In your home the link is made
-    /// without this flag when Claude Code's directory already exists; with
-    /// `--project` it is made only with this flag.
+    /// With `--project`, also create the `./.claude/skills/roost` link.
+    /// User installs already create the link by default.
     #[arg(long)]
     pub claude: bool,
     /// Replace an unmanaged directory, a file, or a foreign symlink at
@@ -209,14 +207,6 @@ fn plugin_note(link: &Path) -> String {
     }
 }
 
-fn no_claude_dir_note(claude_root: &Path) -> String {
-    format!(
-        "the Claude Code directory {} does not exist, so no link was made; run the install \
-         again after installing Claude Code, or pass --claude, to make it",
-        claude_root.display()
-    )
-}
-
 fn failed(message: String) -> CliError {
     CliError::Failed(message)
 }
@@ -316,14 +306,6 @@ fn install(
         .components()
         .collect()
     };
-    // In the home the link follows Claude Code, not the other way round:
-    // a `~/.claude` made here would read as Claude Code installed
-    // (`Home::is_present`).
-    let no_claude_dir = !args.project
-        && !args.claude
-        && want_link
-        && matches!(fs::symlink_metadata(&claude_root), Err(e) if e.kind() == io::ErrorKind::NotFound);
-    let want_link = want_link && !no_claude_dir;
     let claude_skills = claude_root.join("skills");
     let link = claude_skills.join(SKILL_NAME);
     let names: Vec<String> = env.files.iter().map(|(p, _)| p.to_string()).collect();
@@ -404,12 +386,9 @@ fn install(
         Link::Missing
     };
 
-    let mut note = if no_claude_dir {
-        Some(no_claude_dir_note(&claude_root))
-    } else {
+    let mut note =
         (!args.project && want_link && roost_plugin_loaded(&claude_root, env.plugin_dirs))
-            .then(|| plugin_note(&link))
-    };
+            .then(|| plugin_note(&link));
     let result = |status: &'static str, target: Option<PathBuf>, note: Option<String>| Installed {
         skill: SKILL_NAME,
         version: env.version.to_string(),
@@ -1176,7 +1155,7 @@ mod tests {
             }
         }
 
-        /// A home where Claude Code is installed: `~/.claude` exists.
+        /// A home with a pre-existing Claude Code directory.
         fn with_claude() -> Self {
             let world = World::new();
             fs::create_dir(world.home.join(".claude")).expect("claude");
@@ -1261,7 +1240,7 @@ mod tests {
 
     #[test]
     fn a_fresh_user_install_writes_the_skill_and_a_relative_link() {
-        let world = World::with_claude();
+        let world = World::new();
         let installed = world.install(&user(), V1).expect("install");
         assert_eq!(installed.status, "installed");
         assert_eq!(installed.scope, "user");
@@ -2040,37 +2019,21 @@ mod tests {
     }
 
     #[test]
-    fn a_home_without_claude_code_gets_no_link_and_no_claude_dir() {
+    fn a_missing_claude_config_override_is_created_instead_of_the_default_dir() {
         let world = World::new();
-        let claude = world.home.join(".claude");
-        let installed = world.install(&user(), V1).expect("install");
-        assert_eq!(installed.status, "installed");
-        assert_eq!(installed.link, None);
-        assert_eq!(installed.target, None);
-        assert_eq!(installed.note, Some(no_claude_dir_note(&claude)));
-        assert_tree(&world.canon(), V1, "9.9.9");
-        assert!(fs::symlink_metadata(&claude).is_err());
-        let json = serde_json::to_value(&installed).expect("serializes");
-        assert!(
-            json.get("link").is_none() && json.get("target").is_none(),
-            "{json}"
+        let env = Env {
+            claude_config_dir: Some("dotfiles/claude"),
+            ..world.env(V1)
+        };
+        let installed = install(&user(), &env, &|_| Ok(())).expect("install");
+        let link = world.home.join("dotfiles/claude/skills/roost");
+        assert_eq!(installed.link, Some(lossy(&link)));
+        assert_eq!(
+            installed.target.as_deref(),
+            Some("../../../.agents/skills/roost")
         );
-
-        let again = world.install(&user(), V1).expect("again");
-        assert_eq!(again.status, "unchanged");
-        assert_eq!(again.note, Some(no_claude_dir_note(&claude)));
-        assert!(fs::symlink_metadata(&claude).is_err());
-
-        let updated = world.install(&user(), V2).expect("update");
-        assert_eq!(updated.status, "updated");
-        assert!(fs::symlink_metadata(&claude).is_err());
-
-        // Once Claude Code is there, the same command makes the link.
-        fs::create_dir(&claude).expect("claude");
-        let linked = world.install(&user(), V2).expect("link");
-        assert_eq!(linked.status, "updated");
-        assert_eq!(linked.note, None);
-        assert!(same_dir(&world.link(), &world.canon()));
+        assert!(same_dir(&link, &world.canon()));
+        assert!(!world.home.join(".claude").exists());
     }
 
     #[test]
@@ -2090,11 +2053,7 @@ mod tests {
     #[test]
     fn a_failed_install_takes_back_the_claude_dirs_it_made() {
         let world = World::new();
-        let args = Args {
-            claude: true,
-            ..user()
-        };
-        let error = install(&args, &world.env(V1), &|step| match step {
+        let error = install(&user(), &world.env(V1), &|step| match step {
             Step::SkillPlaced => Err(io::Error::other("injected")),
             Step::SkillStaged | Step::LinkAside => Ok(()),
         })

@@ -166,7 +166,6 @@ fn claude_with_no_claude_is_usage() {
 #[test]
 fn install_then_reinstall_reports_installed_then_unchanged() {
     let world = World::new();
-    std::fs::create_dir(world.home.join(".claude")).expect("Claude Code's directory");
     let output = world.roostctl(&["skill", "install", "--json"]);
     assert_exit(&output, 0);
     let first = json(&stdout(&output));
@@ -213,6 +212,36 @@ fn install_then_reinstall_reports_installed_then_unchanged() {
 }
 
 #[test]
+fn reinstall_refreshes_an_older_managed_copy_and_its_references() {
+    let world = World::new();
+    let dir = world.home.join(".agents/skills/roost");
+    let reference = "references/orchestrating-agents.md";
+    std::fs::create_dir_all(dir.join("references")).expect("old install");
+    std::fs::write(dir.join("SKILL.md"), "old skill").expect("skill");
+    std::fs::write(dir.join(reference), "old reference").expect("reference");
+    std::fs::write(
+        dir.join(".roostctl-managed"),
+        format!("managed by roostctl skill install (0.1.0)\nSKILL.md\n{reference}\n"),
+    )
+    .expect("marker");
+
+    let output = world.roostctl(&["skill", "install", "--json"]);
+    assert_exit(&output, 0);
+    assert_eq!(json(&stdout(&output))["status"], "updated");
+    let linked = world.home.join(".claude/skills/roost");
+    assert_eq!(
+        std::fs::read(linked.join("SKILL.md")).expect("skill"),
+        skill_md()
+    );
+    let shown = world.roostctl(&["skill", "show", "orchestrating-agents"]);
+    assert_exit(&shown, 0);
+    assert_eq!(
+        std::fs::read(linked.join(reference)).expect("reference"),
+        shown.stdout
+    );
+}
+
+#[test]
 fn project_installs_into_the_working_directory_with_no_link() {
     let world = World::new();
     let output = world.roostctl(&["skill", "install", "--project", "--json"]);
@@ -253,36 +282,81 @@ fn an_unmanaged_skill_directory_is_refused_with_exit_1() {
 }
 
 #[test]
-fn a_home_without_claude_code_gets_no_link_and_a_note() {
+fn adding_the_link_upgrades_a_standalone_install_without_rewriting_the_skill() {
+    use std::os::unix::fs::MetadataExt;
+
     let world = World::new();
-    let output = world.roostctl(&["skill", "install", "--json"]);
+    let output = world.roostctl(&["skill", "install", "--no-claude", "--json"]);
     assert_exit(&output, 0);
     let result = json(&stdout(&output));
     assert_eq!(
         keys(&result),
-        ["dir", "files", "note", "scope", "skill", "status", "version"]
+        ["dir", "files", "scope", "skill", "status", "version"]
     );
     assert_eq!(result["status"], "installed");
-    assert!(
-        result["note"]
-            .as_str()
-            .is_some_and(|note| note.contains("--claude")),
-        "{result}"
-    );
     assert!(!world.home.join(".claude").exists());
+    let dir = world.home.join(".agents/skills/roost");
+    let inode = dir.metadata().expect("installed directory").ino();
+
+    let output = world.roostctl(&["skill", "install", "--json"]);
+    assert_exit(&output, 0);
+    let result = json(&stdout(&output));
+    assert_eq!(result["status"], "updated");
+    assert_eq!(result["target"], "../../.agents/skills/roost");
+    assert_eq!(
+        world
+            .home
+            .join(".claude/skills/roost")
+            .metadata()
+            .expect("link")
+            .ino(),
+        inode
+    );
+}
+
+#[test]
+fn the_skill_link_alone_does_not_report_claude_code_as_installed() {
+    let world = World::new();
+    let output = world.roostctl(&["skill", "install"]);
+    assert_exit(&output, 0);
+    let claude_present = || {
+        let output = world.roostctl(&["agent", "status", "--json"]);
+        assert_exit(&output, 0);
+        let rows = json(&stdout(&output));
+        let claude = rows
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|row| row["agent"] == "claude")
+            .expect("Claude row");
+        claude["present"].as_bool().expect("present")
+    };
+    assert!(world.home.join(".claude/skills/roost").is_symlink());
+    assert!(!claude_present());
+    std::fs::write(world.home.join(".claude/settings.json"), "{}").expect("settings");
+    assert!(claude_present());
+}
+
+#[test]
+fn a_marketplace_install_gets_the_duplicate_skill_advisory() {
+    let world = World::new();
+    let claude = world.home.join(".claude");
+    std::fs::create_dir(&claude).expect("Claude config");
+    std::fs::write(
+        claude.join("settings.json"),
+        r#"{"enabledPlugins":{"roost@roost":true}}"#,
+    )
+    .expect("settings");
+
+    let output = world.roostctl(&["skill", "install", "--json"]);
+    assert_exit(&output, 0);
+    assert!(output.stderr.is_empty());
+    let result = json(&stdout(&output));
+    let note = result["note"].as_str().expect("plugin advisory");
+    assert!(note.contains("roost:roost") && note.contains("--no-claude"));
+    assert!(claude.join("skills/roost").is_symlink());
 
     let output = world.roostctl(&["skill", "install"]);
     assert_exit(&output, 0);
-    assert!(
-        stderr(&output).starts_with("roostctl: note: "),
-        "{}",
-        stderr(&output)
-    );
-    assert!(!world.home.join(".claude").exists());
-
-    let output = world.roostctl(&["skill", "install", "--claude", "--json"]);
-    assert_exit(&output, 0);
-    let result = json(&stdout(&output));
-    assert_eq!(result["target"], "../../.agents/skills/roost");
-    assert!(world.home.join(".claude/skills/roost").is_dir());
+    assert_eq!(stderr(&output), format!("roostctl: note: {note}\n"));
 }
