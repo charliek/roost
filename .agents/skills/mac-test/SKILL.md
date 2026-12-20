@@ -1,5 +1,7 @@
 ---
 name: mac-test
+metadata:
+  internal: "true"
 description: Verify roost changes on a Mac, either the one you are on or a remote Mac over ssh. Covers the lane map (which make targets force-quit a running Roost app), checks that protect the human's live session, launching a dev Roost-Iced.app for a person to try, driving a production Roost.app bundle (and its identity guard), taking screenshots, the Mac real-input harness (real CGEvents and Accessibility through the never-rebuilt runner app) with `make mac-real-input-check`, the remote recipe (shell, sync by git bundle, lock, locked-screen stop), CI facts and gotchas. Use when asked to run, verify or screenshot Roost on macOS, run e2e-iced-bundle or e2e-iced-real-input-mac, or test on a Mac you reach over ssh. For Linux see `linux-test` (a shed VM, from a Mac) and `popos-test` (a native Linux box).
 ---
 

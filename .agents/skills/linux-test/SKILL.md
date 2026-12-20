@@ -1,5 +1,7 @@
 ---
 name: linux-test
+metadata:
+  internal: "true"
 description: Run roost's Linux iced tests from a Mac inside a shed VM (Apple VZ microVM with a real kernel + /dev/uinput). The only local way to exercise the cage+uinput Wayland pointer-drag guard, which Docker Desktop can't run (its LinuxKit kernel has no /dev/uinput). Use when asked to run/verify Linux behavior, the e2e-iced suites, or the Wayland iced real-input checks locally on a Mac (vs. only on CI).
 ---
 
