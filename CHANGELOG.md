@@ -9,6 +9,30 @@ builds the DMG + `.deb`s and publishes to the apt repo. Bump
 `[workspace.package].version` in `Cargo.toml` to match before tagging (the
 release workflow asserts they agree).
 
+## v0.2.2 — 2026-12-20
+
+_Align `roostctl skill install` and repo contributor skills with the shared CLI
+skill convention, plus security dependency updates._
+
+### Changed
+
+- **User-scope Claude skill link by default** (#755) — `roostctl skill install`
+  now creates `~/.claude/skills/roost` (or `$CLAUDE_CONFIG_DIR/skills/roost`)
+  by default even when `~/.claude` does not exist yet, while keeping Claude
+  Code detection accurate when only that link is present.
+- **Repository contributor skills layout** (#755) — moved internal contributor
+  skills (`linux-test`, `mac-test`, `popos-test`) to `.agents/skills/` with
+  per-skill `.claude/skills/` symlinks and `metadata.internal: "true"` so
+  `npx skills` installs only `skills/roost/`.
+- **Docs & CI** (#753, #755) — updated CLI reference, README, and agent-skill
+  guide for `roostctl`, `npx skills`, and Claude Code refresh workflows; pinned
+  Flutter `3.47.8` in `mobile/.mise.toml`.
+
+### Fixed
+
+- **Security dependency updates** (#754) — updated `serde_json`,
+  `curve25519-dalek`, and `p521` to clear security advisories.
+
 ## v0.2.1 — 2026-12-05
 
 _Arch Linux / Omarchy packaging, a bash `PS0` fix for Starship users, and
