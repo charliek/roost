@@ -231,5 +231,14 @@
       <sparkle:releaseNotesLink>https://github.com/charliek/roost/releases/tag/v0.2.1</sparkle:releaseNotesLink>
       <enclosure url="https://github.com/charliek/roost/releases/download/v0.2.1/Roost-0.2.1.dmg" type="application/octet-stream" sparkle:edSignature="X9PMfCQDe1z7vbY//LwNNLQLjF3LKnL2Q9ODoln8eV1VH7WxJyWztJWt6pOdvNYGiyOOc1DtSty71u8zDbG9DA==" length="20106553" />
     </item>
+    <item>
+      <title>0.2.2</title>
+      <pubDate>Mon, 21 Dec 2026 03:13:09 +0000</pubDate>
+      <sparkle:version>0.2.2</sparkle:version>
+      <sparkle:shortVersionString>0.2.2</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0.0</sparkle:minimumSystemVersion>
+      <sparkle:releaseNotesLink>https://github.com/charliek/roost/releases/tag/v0.2.2</sparkle:releaseNotesLink>
+      <enclosure url="https://github.com/charliek/roost/releases/download/v0.2.2/Roost-0.2.2.dmg" type="application/octet-stream" sparkle:edSignature="ODqxdmEkf4194uoRYRVA9d/TEyeDChob1Ytmcrd4dsvo/leqUn/uPucPp5dB4wrVqilE4aHkSAt0vdH0PXS9DQ==" length="20098488" />
+    </item>
   </channel>
 </rss>
