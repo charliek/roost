@@ -66,6 +66,12 @@ version, files or link change and `unchanged` when they already match.
 If an older install skipped a missing Claude directory, the next default
 install adds the link. Pass `--no-claude` to keep the previous layout.
 
+**To see where a copy stands**, run `roostctl skill status`. It says which
+version wrote it and whether it was edited or is out of date.
+
+**To remove it**, run `roostctl skill uninstall`. That takes the copy and
+the Claude Code link to it, and asks for `--force` if you edited the copy.
+
 The CLI refuses to replace a copy installed by another tool without
 `--force`. Back up local edits before switching installers. The
 [CLI reference](../reference/cli.md#skill-install) covers ownership,
@@ -131,7 +137,7 @@ there is today.
 
 It needs no running Roost — an agent has to be able to read the skill
 before it can check whether one is running. Bare `roostctl skill` prints
-help naming `show` and `install`; up to Roost 0.1.0 it printed the skill
+help naming its verbs; up to Roost 0.1.0 it printed the skill
 itself.
 
 ## `roostctl --help` is the syntax authority

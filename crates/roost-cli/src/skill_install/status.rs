@@ -1,0 +1,586 @@
+//! `roostctl skill status` and `roostctl skill uninstall`: what is
+//! installed, whether it was edited or is outdated, and removing it. The
+//! JSON and the fingerprint follow the shared `cli-skills` convention
+//! (charliek/agent-skills, `skills/cli-skills`, section 3), which other
+//! programs read, so neither changes here alone.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use roost_agent_install::skill_files::SKILL_NAME;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use super::{
+    check_parents, failed, io_failed, lossy, marker_files, marker_version, places, read_regular,
+    same_dir, shell_word, targets_slot, with_env, Aside, Env, Places, FINDER_FILE, MARKER,
+    MARKER_CAP,
+};
+use crate::error::CliError;
+
+const CLI: &str = "roostctl";
+const FINGERPRINT_HEAD: &str = "files sha256 (";
+const FILE_CAP: u64 = 4 << 20;
+
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct StatusArgs {
+    /// Look at `./.agents/skills/roost/` in the current directory instead
+    /// of your home.
+    #[arg(long)]
+    pub project: bool,
+}
+
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct UninstallArgs {
+    /// Remove `./.agents/skills/roost/` in the current directory and the
+    /// `./.claude/skills/roost` link to it instead of those in your home.
+    #[arg(long)]
+    pub project: bool,
+    /// Remove the copy even if it was edited. One that roostctl did not
+    /// write stays all the same.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    /// A directory with roostctl's marker.
+    Managed,
+    Missing,
+    /// Something that roostctl did not write.
+    Unmanaged,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Status {
+    cli: &'static str,
+    version: String,
+    scope: &'static str,
+    skills: [Entry; 1],
+    update: Vec<&'static str>,
+    remove: Vec<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct Entry {
+    skill: &'static str,
+    state: State,
+    dir: String,
+    /// The Claude Code link, when it leads to `dir`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<String>,
+    /// Set when the copy is managed.
+    #[serde(flatten)]
+    copy: Option<ManagedCopy>,
+}
+
+/// A managed copy, next to its marker and to what this binary ships.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct ManagedCopy {
+    installed_version: String,
+    /// `None`, and null in JSON, when nothing shows what was written.
+    edited: Option<bool>,
+    /// This binary ships other files than it last wrote.
+    outdated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Uninstalled {
+    cli: &'static str,
+    version: String,
+    scope: &'static str,
+    skills: [Removed; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Removed {
+    skill: &'static str,
+    status: &'static str,
+    dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<String>,
+}
+
+pub fn run_status(args: &StatusArgs, json: bool) -> Result<i32, CliError> {
+    let found = with_env(args.project, claude_config_dir, |env| {
+        status(args.project, env)
+    })?;
+    super::print(&found, json, describe)?;
+    Ok(0)
+}
+
+pub fn run_uninstall(args: &UninstallArgs, json: bool) -> Result<i32, CliError> {
+    let gone = with_env(args.project, claude_config_dir, |env| {
+        uninstall(args, env, &|_| Ok(()))
+    })?;
+    super::print(&gone, json, describe_removal)?;
+    super::print_note(json, gone.note.as_deref());
+    Ok(0)
+}
+
+/// `$CLAUDE_CONFIG_DIR` as these two read it. The install refuses one that
+/// is not UTF-8, so it can have made no link there, and the copy can still
+/// be looked at and removed.
+fn claude_config_dir(_key: &str, value: Option<OsString>) -> Result<Option<String>, CliError> {
+    Ok(value.map(|value| value.to_string_lossy().into_owned()))
+}
+
+fn describe(status: &Status) -> String {
+    let [entry] = &status.skills;
+    let Some(copy) = &entry.copy else {
+        return match entry.state {
+            State::Missing => format!("{SKILL_NAME} skill is not installed at {}\n", entry.dir),
+            _ => format!("{} was not written by {CLI}\n", entry.dir),
+        };
+    };
+    let mut text = format!(
+        "{SKILL_NAME} skill {} ({} scope)",
+        copy.installed_version, status.scope
+    );
+    if copy.outdated {
+        text += ", outdated";
+    }
+    match copy.edited {
+        Some(false) => {}
+        Some(true) => text += ", edited",
+        None => text += ", possibly edited",
+    }
+    text += &format!("\n  dir:  {}\n", entry.dir);
+    if let Some(link) = &entry.link {
+        text += &format!("  link: {link}\n");
+    }
+    text
+}
+
+fn describe_removal(gone: &Uninstalled) -> String {
+    let [skill] = &gone.skills;
+    if skill.status == "absent" {
+        return format!("{SKILL_NAME} skill is not installed at {}\n", skill.dir);
+    }
+    let mut text = format!(
+        "{SKILL_NAME} skill removed ({} scope)\n  dir:  {}\n",
+        gone.scope, skill.dir
+    );
+    if let Some(link) = &skill.link {
+        text += &format!("  link: {link}\n");
+    }
+    text
+}
+
+/// The Claude Code link, when it leads to the skill or to where that would
+/// be. An install without the link never looks at the Claude Code
+/// directory, so nothing there may stand in the way of the copy.
+fn our_link(places: &Places, project: bool) -> Option<&Path> {
+    check_parents(&[&places.claude_root, &places.claude_skills], project).ok()?;
+    let link = places.link.as_path();
+    if !fs::symlink_metadata(link).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let ours = match fs::symlink_metadata(&places.canon) {
+        Ok(_) => same_dir(link, &places.canon),
+        Err(_) => targets_slot(link, &places.canon),
+    };
+    ours.then_some(link)
+}
+
+fn status(project: bool, env: &Env<'_>) -> Result<Status, CliError> {
+    let places = places(project, env)?;
+    check_parents(&[&places.agents_root, &places.agents_skills], project)?;
+    let (state, copy) = inspect_copy(&places.canon, env)?;
+    let link = our_link(&places, project).filter(|_| state != State::Missing);
+    let (update, remove) = commands(project, state, link.is_some());
+    Ok(Status {
+        cli: CLI,
+        version: env.version.to_string(),
+        scope: places.scope,
+        skills: [Entry {
+            skill: SKILL_NAME,
+            state,
+            dir: lossy(&places.canon),
+            link: link.map(lossy),
+            copy,
+        }],
+        update,
+        remove,
+    })
+}
+
+/// The commands that bring the copy up to date and take it away. The
+/// update leaves the Claude Code link as it is, made or not.
+fn commands(project: bool, state: State, linked: bool) -> (Vec<&'static str>, Vec<&'static str>) {
+    let mut update = vec![CLI, "skill", "install"];
+    let mut remove = vec![CLI, "skill", "uninstall"];
+    if project {
+        update.push("--project");
+        remove.push("--project");
+    }
+    match (project, linked) {
+        (true, true) => update.push("--claude"),
+        (false, false) if state != State::Missing => update.push("--no-claude"),
+        _ => {}
+    }
+    (update, remove)
+}
+
+/// Check the copy and the link, move both out of the places agents read,
+/// check again where nothing else writes, and only then delete. Any failure
+/// before that puts both back. `moved_from` is for the tests: it is given
+/// each destination just moved, and can fail the uninstall there.
+fn uninstall(
+    args: &UninstallArgs,
+    env: &Env<'_>,
+    moved_from: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<Uninstalled, CliError> {
+    let places = places(args.project, env)?;
+    check_parents(&[&places.agents_root, &places.agents_skills], args.project)?;
+    let canon = &places.canon;
+    let (state, copy) = inspect_copy(canon, env)?;
+    if state != State::Missing {
+        check_removable(canon, copy.as_ref(), args.force)?;
+    }
+    let link = match our_link(&places, args.project) {
+        Some(link) => {
+            let target = fs::read_link(link).map_err(|e| io_failed("cannot read", link, &e))?;
+            Some((link, target))
+        }
+        None => None,
+    };
+
+    let mut moved: Vec<(Aside, &Path)> = Vec::new();
+    let taken = (|| {
+        if state != State::Missing {
+            moved.push((take(canon, &places.agents_skills, "old")?, canon));
+            moved_from(canon).map_err(|e| failed(e.to_string()))?;
+            let (_, copy) = inspect_copy(&moved[0].0.path, env)?;
+            check_removable(canon, copy.as_ref(), args.force)?;
+        }
+        if let Some((link, target)) = &link {
+            let aside = take(link, &places.claude_skills, "oldlink")?;
+            let same = fs::read_link(&aside.path).is_ok_and(|now| now == *target);
+            moved.push((aside, link));
+            moved_from(link).map_err(|e| failed(e.to_string()))?;
+            if !same {
+                return Err(failed(format!(
+                    "{} changed during the uninstall; run it again",
+                    link.display()
+                )));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = taken {
+        let problems: Vec<String> = moved
+            .iter()
+            .rev()
+            .filter_map(|(aside, from)| put_back(aside, from).err())
+            .collect();
+        return Err(if problems.is_empty() {
+            error
+        } else {
+            failed(format!(
+                "{}; the rollback failed: {}",
+                error.message(),
+                problems.join("; ")
+            ))
+        });
+    }
+
+    let leftovers: Vec<String> = moved
+        .iter()
+        .filter_map(|(aside, from)| {
+            let error = aside.discard().err()?;
+            Some(format!(
+                "what was at {} is still at {} ({error})",
+                from.display(),
+                aside.holder.display()
+            ))
+        })
+        .collect();
+    Ok(Uninstalled {
+        cli: CLI,
+        version: env.version.to_string(),
+        scope: places.scope,
+        skills: [Removed {
+            skill: SKILL_NAME,
+            status: if moved.is_empty() {
+                "absent"
+            } else {
+                "removed"
+            },
+            dir: lossy(canon),
+            link: link.map(|(link, _)| lossy(link)),
+        }],
+        note: (!leftovers.is_empty()).then(|| leftovers.join("; ")),
+    })
+}
+
+/// Move `from`, in `skills`, next to the real directory behind `skills`:
+/// the same filesystem, and no agent looks there.
+fn take(from: &Path, skills: &Path, kind: &str) -> Result<Aside, CliError> {
+    let real = fs::canonicalize(skills).map_err(|e| io_failed("cannot resolve", skills, &e))?;
+    let parent = real
+        .parent()
+        .ok_or_else(|| failed(format!("{} has no parent", real.display())))?;
+    Aside::take(from, parent, kind)
+}
+
+/// Undo a move, unless something new is at `to`: a rename would replace a
+/// file or a link there without a word.
+fn put_back(aside: &Aside, to: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(format!(
+            "something new is at {}; what was there is at {}",
+            to.display(),
+            aside.path.display()
+        ));
+    }
+    aside.restore(to)
+}
+
+/// An error unless a copy as inspected may be removed. `canon` is where it
+/// was installed.
+fn check_removable(canon: &Path, copy: Option<&ManagedCopy>, force: bool) -> Result<(), CliError> {
+    let shown = canon.display();
+    let why = match copy.map(|copy| copy.edited) {
+        None => {
+            return Err(failed(format!(
+                "{shown} was not written by {CLI}, so it stays; if nobody needs it, remove it \
+                 with `rm -r {}`",
+                shell_word(canon)
+            )))
+        }
+        Some(Some(false)) => return Ok(()),
+        Some(_) if force => return Ok(()),
+        Some(Some(true)) => "was edited",
+        Some(None) => "may have been edited",
+    };
+    Err(failed(format!(
+        "{shown} {why} since {CLI} wrote it; re-run with --force to remove it"
+    )))
+}
+
+/// What is at `dir`, and how it compares when it is managed.
+fn inspect_copy(dir: &Path, env: &Env<'_>) -> Result<(State, Option<ManagedCopy>), CliError> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((State::Missing, None)),
+        Err(e) => return Err(io_failed("cannot inspect", dir, &e)),
+        Ok(meta) if !meta.is_dir() => return Ok((State::Unmanaged, None)),
+        Ok(_) => {}
+    }
+    let path = dir.join(MARKER);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((State::Unmanaged, None)),
+        Err(e) => return Err(io_failed("cannot inspect", &path, &e)),
+        Ok(meta) if !meta.is_file() => return Ok((State::Unmanaged, None)),
+        Ok(_) => {}
+    }
+    let marker =
+        read_regular(&path, MARKER_CAP, false).map_err(|e| io_failed("cannot read", &path, &e))?;
+    let marker = String::from_utf8(marker).unwrap_or_default();
+    let (Some(version), Some(_)) = (marker_version(&marker), marker_files(&marker)) else {
+        return Ok((State::Unmanaged, None));
+    };
+    let now = tree_fingerprint(dir).map_err(|e| io_failed("cannot read", dir, &e))?;
+    let ours = shipped(env.files);
+    let (edited, outdated) = match marker.lines().find_map(fingerprint_line) {
+        Some(wrote) => (Some(now.as_deref() != Some(wrote)), wrote != ours),
+        None if now.as_ref() == Some(&ours) => (Some(false), false),
+        None => (None, true),
+    };
+    Ok((
+        State::Managed,
+        Some(ManagedCopy {
+            installed_version: version.to_string(),
+            edited,
+            outdated,
+        }),
+    ))
+}
+
+/// The marker's last line: the fingerprint of the files written beside it.
+pub(super) fn marker_line(files: &[(&str, &str)]) -> String {
+    format!("{FINGERPRINT_HEAD}{})\n", shipped(files))
+}
+
+/// The fingerprint in a marker's line, when it is the line for it.
+pub(super) fn fingerprint_line(line: &str) -> Option<&str> {
+    let sum = line.strip_prefix(FINGERPRINT_HEAD)?.strip_suffix(')')?;
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    (sum.len() == 64 && sum.bytes().all(hex)).then_some(sum)
+}
+
+/// The fingerprint of `files` as an install writes them.
+fn shipped(files: &[(&str, &str)]) -> String {
+    let sums = files
+        .iter()
+        .map(|(path, text)| (path.to_string(), sha256(text.as_bytes())));
+    fingerprint(&sums.collect())
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// The SHA-256 of what `sha256sum` prints for the files, in the byte order
+/// of their paths. Keys are paths with `/`.
+fn fingerprint(sums: &BTreeMap<String, String>) -> String {
+    let lines: String = sums
+        .iter()
+        .map(|(path, sum)| format!("{sum}  {path}\n"))
+        .collect();
+    sha256(lines.as_bytes())
+}
+
+/// The fingerprint of the files in `root`, or `None` when something there
+/// is not a plain file that an install could have written.
+fn tree_fingerprint(root: &Path) -> io::Result<Option<String>> {
+    let mut found = Vec::new();
+    super::walk(root, Path::new(""), &mut found)?;
+    let mut sums = BTreeMap::new();
+    for (rel, kind) in found {
+        if kind.is_dir() {
+            continue;
+        }
+        let (true, Some(path)) = (kind.is_file(), rel.to_str()) else {
+            return Ok(None);
+        };
+        if path == MARKER || rel.file_name() == Some(FINDER_FILE.as_ref()) {
+            continue;
+        }
+        let bytes = read_regular(&root.join(&rel), FILE_CAP, false)
+            .map_err(|e| io::Error::other(format!("{}: {e}", rel.display())))?;
+        sums.insert(path.to_string(), sha256(&bytes));
+    }
+    Ok(Some(fingerprint(&sums)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    const FILES: &[(&str, &str)] = &[("SKILL.md", "hello\n"), ("references/a.md", "world\n")];
+
+    fn home() -> (tempfile::TempDir, PathBuf) {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let home = fs::canonicalize(scratch.path()).expect("resolve");
+        (scratch, home)
+    }
+
+    fn env(home: &Path) -> Env<'_> {
+        Env {
+            home: Some(home),
+            cwd: None,
+            claude_config_dir: None,
+            plugin_dirs: None,
+            version: "9.9.9",
+            files: FILES,
+        }
+    }
+
+    fn install(env: &Env<'_>) {
+        super::super::install(&Default::default(), env, &|_| Ok(())).expect("install");
+    }
+
+    fn names(dir: &Path) -> Vec<OsString> {
+        let entries = fs::read_dir(dir).expect("read");
+        entries.map(|e| e.expect("entry").file_name()).collect()
+    }
+
+    /// The vector in the shared convention, so every CLI computes the same
+    /// one.
+    #[test]
+    fn the_fingerprint_matches_the_shared_vector() {
+        let vector = "fbd45a481ea0fd73ae4a10f6ad7ecec299c21f96c1cd2a0f27bdb5cf9bfaa297";
+        assert_eq!(shipped(FILES), vector);
+        let (_scratch, home) = home();
+        install(&env(&home));
+        let dir = home.join(".agents/skills/roost");
+        fs::write(dir.join("references/.DS_Store"), "").expect("finder");
+        let found = || tree_fingerprint(&dir).expect("read");
+        assert_eq!(found().as_deref(), Some(vector));
+        symlink("SKILL.md", dir.join("link")).expect("link");
+        assert_eq!(found(), None);
+    }
+
+    #[test]
+    fn a_failed_uninstall_puts_both_back() {
+        let (_scratch, home) = home();
+        let env = env(&home);
+        install(&env);
+        let dir = home.join(".agents/skills/roost");
+        let link = home.join(".claude/skills/roost");
+        for stop in [&dir, &link] {
+            let error = uninstall(&UninstallArgs::default(), &env, &|from| {
+                assert!(fs::symlink_metadata(from).is_err());
+                if from == stop {
+                    return Err(io::Error::other("injected"));
+                }
+                Ok(())
+            });
+            assert!(error.expect_err("fails").message().contains("injected"));
+            assert!(same_dir(&link, &dir));
+            assert_eq!(names(&home.join(".agents")), ["skills"]);
+            assert_eq!(names(&home.join(".claude")), ["skills"]);
+        }
+
+        // An edit between the first look and the move is seen in the second.
+        let edit = |from: &Path| {
+            if from == dir {
+                let held = names(&home.join(".agents"));
+                let held = held.iter().find(|name| *name != "skills").expect("held");
+                let file = home.join(".agents").join(held).join("entry/SKILL.md");
+                fs::write(file, "mine")?;
+            }
+            Ok(())
+        };
+        let error = uninstall(&UninstallArgs::default(), &env, &edit).expect_err("edited");
+        assert!(error.message().contains("was edited"), "{error:?}");
+        assert_eq!(
+            fs::read_to_string(link.join("SKILL.md")).expect("kept"),
+            "mine"
+        );
+
+        // Something new in the slot is not replaced by the way back.
+        let error = uninstall(
+            &UninstallArgs {
+                force: true,
+                ..Default::default()
+            },
+            &env,
+            &|from| {
+                fs::write(from, "new")?;
+                Err(io::Error::other("injected"))
+            },
+        );
+        let error = error.expect_err("fails");
+        assert!(
+            error.message().contains("rollback failed: something new"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read_to_string(&dir).expect("new"), "new");
+    }
+
+    #[test]
+    fn the_claude_config_dir_is_where_the_link_is_looked_for() {
+        let (_scratch, home) = home();
+        let env = Env {
+            claude_config_dir: Some("elsewhere"),
+            ..env(&home)
+        };
+        install(&env);
+        let link = home.join("elsewhere/skills/roost");
+        let found = status(false, &env).expect("status");
+        assert_eq!(found.skills[0].link, Some(lossy(&link)));
+        assert_eq!(found.update, ["roostctl", "skill", "install"]);
+        uninstall(&UninstallArgs::default(), &env, &|_| Ok(())).expect("uninstall");
+        assert!(fs::symlink_metadata(link).is_err());
+    }
+}

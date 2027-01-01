@@ -11,7 +11,7 @@
 //! Never dials a UI. Every path derives from one root (`$HOME`, or the
 //! working directory under `--project`) handed in through [`Env`].
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -26,6 +26,8 @@ use roost_agent_install::Home;
 use serde::Serialize;
 
 use crate::error::CliError;
+
+pub mod status;
 
 const MARKER: &str = ".roostctl-managed";
 /// What macOS Finder leaves in a directory it has shown. Never read and
@@ -95,8 +97,26 @@ pub struct Installed {
 }
 
 pub fn run(args: &Args, json: bool) -> Result<i32, CliError> {
+    let installed = with_env(
+        args.project,
+        |key, value| claude_config_dir(args, key, value),
+        |env| install(args, env, &|_| Ok(())),
+    )?;
+    print(&installed, json, describe)?;
+    print_note(json, installed.note.as_deref());
+    Ok(0)
+}
+
+/// Hand `work` this process's environment and the files this binary ships.
+/// `claude_config_dir` decides what to make of `$CLAUDE_CONFIG_DIR`, given
+/// that name and its value.
+fn with_env<T>(
+    project: bool,
+    claude_config_dir: impl FnOnce(&str, Option<OsString>) -> Result<Option<String>, CliError>,
+    work: impl FnOnce(&Env<'_>) -> Result<T, CliError>,
+) -> Result<T, CliError> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let cwd = if args.project {
+    let cwd = if project {
         Some(
             std::env::current_dir()
                 .map_err(|e| CliError::Failed(format!("cannot read the working directory: {e}")))?,
@@ -105,34 +125,37 @@ pub fn run(args: &Args, json: bool) -> Result<i32, CliError> {
         None
     };
     let claude_config_dir = config_dir_env(Agent::Claude)
-        .map(|key| claude_config_dir(args, key, std::env::var_os(key)))
+        .map(|key| claude_config_dir(key, std::env::var_os(key)))
         .transpose()?
         .flatten();
     let plugin_dirs = std::env::var_os(CLAUDE_PLUGIN_DIRS);
-    let installed = install(
-        args,
-        &Env {
-            home: home.as_deref(),
-            cwd: cwd.as_deref(),
-            claude_config_dir: claude_config_dir.as_deref(),
-            plugin_dirs: plugin_dirs.as_deref(),
-            version: env!("CARGO_PKG_VERSION"),
-            files: SKILL_FILES,
-        },
-        &|_| Ok(()),
-    )?;
+    work(&Env {
+        home: home.as_deref(),
+        cwd: cwd.as_deref(),
+        claude_config_dir: claude_config_dir.as_deref(),
+        plugin_dirs: plugin_dirs.as_deref(),
+        version: env!("CARGO_PKG_VERSION"),
+        files: SKILL_FILES,
+    })
+}
+
+fn print<T: Serialize>(result: &T, json: bool, describe: fn(&T) -> String) -> Result<(), CliError> {
     let text = if json {
-        serde_json::to_string_pretty(&installed)
+        serde_json::to_string_pretty(result)
             .map_err(|e| CliError::Failed(format!("encode the result as JSON: {e}")))?
             + "\n"
     } else {
-        describe(&installed)
+        describe(result)
     };
     crate::stdout::write(text.as_bytes());
-    if let (false, Some(note)) = (json, &installed.note) {
+    Ok(())
+}
+
+/// A note goes to stderr, unless the JSON already carries it.
+fn print_note(json: bool, note: Option<&str>) {
+    if let (false, Some(note)) = (json, note) {
         let _ = writeln!(io::stderr().lock(), "roostctl: note: {note}");
     }
-    Ok(0)
 }
 
 /// `$CLAUDE_CONFIG_DIR` (named `key`) as the install reads it: not at all
@@ -142,7 +165,7 @@ pub fn run(args: &Args, json: bool) -> Result<i32, CliError> {
 fn claude_config_dir(
     args: &Args,
     key: &str,
-    value: Option<std::ffi::OsString>,
+    value: Option<OsString>,
 ) -> Result<Option<String>, CliError> {
     if args.no_claude || args.project {
         return Ok(None);
@@ -263,6 +286,59 @@ enum Inspection {
     Unmanaged(String),
 }
 
+/// Both destinations and their parents, in one scope.
+struct Places {
+    scope: &'static str,
+    agents_root: PathBuf,
+    agents_skills: PathBuf,
+    canon: PathBuf,
+    claude_root: PathBuf,
+    claude_skills: PathBuf,
+    link: PathBuf,
+}
+
+fn places(project: bool, env: &Env<'_>) -> Result<Places, CliError> {
+    let (scope, base) = if project {
+        let cwd = env
+            .cwd
+            .filter(|cwd| cwd.is_absolute())
+            .ok_or_else(|| failed("cannot resolve the working directory for --project".into()))?;
+        ("project", cwd)
+    } else {
+        let home = env
+            .home
+            .filter(|home| home.is_absolute())
+            .ok_or_else(|| failed("HOME is not set to an absolute path".into()))?;
+        ("user", home)
+    };
+    let base: PathBuf = base.components().collect();
+    let agents_root = base.join(".agents");
+    let agents_skills = agents_root.join("skills");
+    let claude_root: PathBuf = if project {
+        base.join(".claude")
+    } else {
+        let key = config_dir_env(Agent::Claude);
+        Home::resolve(base, |asked| {
+            (Some(asked) == key)
+                .then(|| env.claude_config_dir.map(str::to_string))
+                .flatten()
+        })
+        .agent_dir(Agent::Claude)
+        .components()
+        .collect()
+    };
+    let claude_skills = claude_root.join("skills");
+    Ok(Places {
+        scope,
+        canon: agents_skills.join(SKILL_NAME),
+        link: claude_skills.join(SKILL_NAME),
+        agents_root,
+        agents_skills,
+        claude_root,
+        claude_skills,
+    })
+}
+
 /// `run`'s whole effect on disk. `fail_at` is asked at each [`Step`], so
 /// a test can fail the install there and watch both destinations roll
 /// back.
@@ -276,38 +352,20 @@ fn install(
             "--claude and --no-claude cannot be combined".into(),
         ));
     }
-    let (scope, base, want_link) = if args.project {
-        let cwd = env
-            .cwd
-            .filter(|cwd| cwd.is_absolute())
-            .ok_or_else(|| failed("cannot resolve the working directory for --project".into()))?;
-        ("project", cwd, args.claude)
+    let want_link = if args.project {
+        args.claude
     } else {
-        let home = env
-            .home
-            .filter(|home| home.is_absolute())
-            .ok_or_else(|| failed("HOME is not set to an absolute path".into()))?;
-        ("user", home, !args.no_claude)
+        !args.no_claude
     };
-    let base: PathBuf = base.components().collect();
-    let agents_root = base.join(".agents");
-    let agents_skills = agents_root.join("skills");
-    let canon = agents_skills.join(SKILL_NAME);
-    let claude_root: PathBuf = if args.project {
-        base.join(".claude")
-    } else {
-        let key = config_dir_env(Agent::Claude);
-        Home::resolve(base.clone(), |asked| {
-            (Some(asked) == key)
-                .then(|| env.claude_config_dir.map(str::to_string))
-                .flatten()
-        })
-        .agent_dir(Agent::Claude)
-        .components()
-        .collect()
-    };
-    let claude_skills = claude_root.join("skills");
-    let link = claude_skills.join(SKILL_NAME);
+    let Places {
+        scope,
+        agents_root,
+        agents_skills,
+        canon,
+        claude_root,
+        claude_skills,
+        link,
+    } = places(args.project, env)?;
     let names: Vec<String> = env.files.iter().map(|(p, _)| p.to_string()).collect();
     let marker = marker_text(env.version, env.files);
 
@@ -784,29 +842,37 @@ fn write_stage(stage: &Path, files: &[(&str, &str)], marker: &str) -> Result<(),
     Ok(())
 }
 
+/// Who wrote the copy, which files, and their fingerprint. Versions from
+/// before the fingerprint read its line as one more file name, which they
+/// accept because it is a plain relative path.
 fn marker_text(version: &str, files: &[(&str, &str)]) -> String {
     let mut text = format!("{MARKER_HEAD} ({version})\n");
     for (path, _) in files {
         text.push_str(path);
         text.push('\n');
     }
-    text
+    text + &status::marker_line(files)
+}
+
+/// The version that wrote an installed marker, or `None` when this command
+/// did not write it.
+fn marker_version(text: &str) -> Option<&str> {
+    let version = text
+        .lines()
+        .next()?
+        .strip_prefix(MARKER_HEAD)?
+        .strip_prefix(" (")?
+        .strip_suffix(')')?;
+    (!version.is_empty()).then_some(version)
 }
 
 /// The files an installed marker lists, or `None` when it is not one
 /// this command wrote.
 fn marker_files(text: &str) -> Option<Vec<PathBuf>> {
-    let mut lines = text.lines();
-    let version = lines
-        .next()?
-        .strip_prefix(MARKER_HEAD)?
-        .strip_prefix(" (")?
-        .strip_suffix(')')?;
-    if version.is_empty() {
-        return None;
-    }
-    lines
-        .filter(|line| !line.is_empty())
+    marker_version(text)?;
+    text.lines()
+        .skip(1)
+        .filter(|line| !line.is_empty() && status::fingerprint_line(line).is_none())
         .map(|line| plain_relative(line).then(|| PathBuf::from(line)))
         .collect()
 }
@@ -1262,7 +1328,10 @@ mod tests {
         assert!(same_dir(&world.link(), &world.canon()));
         assert_eq!(
             fs::read_to_string(world.canon().join(MARKER)).expect("marker"),
-            "managed by roostctl skill install (9.9.9)\nSKILL.md\nreferences/a.md\n"
+            concat!(
+                "managed by roostctl skill install (9.9.9)\nSKILL.md\nreferences/a.md\n",
+                "files sha256 (e9e29c9d8e37cd5a35562aea01e75f92a68b49c10a172cb7e38f23f138c1e658)\n"
+            )
         );
     }
 

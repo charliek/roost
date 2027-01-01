@@ -62,6 +62,9 @@ Use `--project` for just the current directory and add `--claude` to
 include the link there. To read the skill without installing it, run
 `roostctl skill show`.
 
+To see whether the installed copy was edited or is out of date, run
+`roostctl skill status`. To remove it, run `roostctl skill uninstall`.
+
 To install from the repository instead, choose one of these routes.
 
 - Run `npx skills add charliek/roost --skill roost` for the current project.
