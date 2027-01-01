@@ -8,21 +8,22 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use roost_agent_install::skill_files::SKILL_NAME;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    check_parents, failed, io_failed, lossy, marker_files, marker_version, places, read_regular,
-    same_dir, shell_word, targets_slot, with_env, Aside, Env, Places, FINDER_FILE, MARKER,
+    check_parents, failed, io_failed, lossy, marker_files, marker_version, names_slot, places,
+    read_regular, same_dir, shell_word, with_env, Aside, Env, Places, FINDER_FILE, MARKER,
     MARKER_CAP,
 };
 use crate::error::CliError;
 
 const CLI: &str = "roostctl";
 const FINGERPRINT_HEAD: &str = "files sha256 (";
+/// No file that an install writes is near this large.
 const FILE_CAP: u64 = 4 << 20;
 
 #[derive(clap::Args, Debug, Clone, Default)]
@@ -173,27 +174,28 @@ fn describe_removal(gone: &Uninstalled) -> String {
     text
 }
 
-/// The Claude Code link, when it leads to the skill or to where that would
-/// be. An install without the link never looks at the Claude Code
+/// The Claude Code link and its target, when that is the skill or where the
+/// skill would be. Judged on the target as read, so a link that changes
+/// later is never taken for the one that was judged. An install without the link never looks at the Claude Code
 /// directory, so nothing there may stand in the way of the copy.
-fn our_link(places: &Places, project: bool) -> Option<&Path> {
+fn our_link(places: &Places, project: bool) -> Option<(&Path, PathBuf)> {
     check_parents(&[&places.claude_root, &places.claude_skills], project).ok()?;
-    let link = places.link.as_path();
-    if !fs::symlink_metadata(link).ok()?.file_type().is_symlink() {
-        return None;
-    }
-    let ours = match fs::symlink_metadata(&places.canon) {
-        Ok(_) => same_dir(link, &places.canon),
-        Err(_) => targets_slot(link, &places.canon),
+    let (link, skills, canon) = (&places.link, &places.claude_skills, &places.canon);
+    let target = fs::read_link(link).ok()?;
+    let ours = match fs::symlink_metadata(canon) {
+        Ok(_) => same_dir(&skills.join(&target), canon),
+        Err(_) => names_slot(&target, skills, canon),
     };
-    ours.then_some(link)
+    ours.then_some((link, target))
 }
 
 fn status(project: bool, env: &Env<'_>) -> Result<Status, CliError> {
     let places = places(project, env)?;
     check_parents(&[&places.agents_root, &places.agents_skills], project)?;
     let (state, copy) = inspect_copy(&places.canon, env)?;
-    let link = our_link(&places, project).filter(|_| state != State::Missing);
+    let link = our_link(&places, project)
+        .filter(|_| state != State::Missing)
+        .map(|(link, _)| link);
     let (update, remove) = commands(project, state, link.is_some());
     Ok(Status {
         cli: CLI,
@@ -244,13 +246,7 @@ fn uninstall(
     if state != State::Missing {
         check_removable(canon, copy.as_ref(), args.force)?;
     }
-    let link = match our_link(&places, args.project) {
-        Some(link) => {
-            let target = fs::read_link(link).map_err(|e| io_failed("cannot read", link, &e))?;
-            Some((link, target))
-        }
-        None => None,
-    };
+    let link = our_link(&places, args.project);
 
     let mut moved: Vec<(Aside, &Path)> = Vec::new();
     let taken = (|| {
@@ -453,7 +449,11 @@ fn tree_fingerprint(root: &Path) -> io::Result<Option<String>> {
         if path == MARKER || rel.file_name() == Some(FINDER_FILE.as_ref()) {
             continue;
         }
-        let bytes = read_regular(&root.join(&rel), FILE_CAP, false)
+        let file = root.join(&rel);
+        if fs::symlink_metadata(&file)?.len() > FILE_CAP {
+            return Ok(None);
+        }
+        let bytes = read_regular(&file, FILE_CAP, false)
             .map_err(|e| io::Error::other(format!("{}: {e}", rel.display())))?;
         sums.insert(path.to_string(), sha256(&bytes));
     }
@@ -464,7 +464,6 @@ fn tree_fingerprint(root: &Path) -> io::Result<Option<String>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
 
     const FILES: &[(&str, &str)] = &[("SKILL.md", "hello\n"), ("references/a.md", "world\n")];
 
@@ -506,6 +505,11 @@ mod tests {
         fs::write(dir.join("references/.DS_Store"), "").expect("finder");
         let found = || tree_fingerprint(&dir).expect("read");
         assert_eq!(found().as_deref(), Some(vector));
+        let large = dir.join("large");
+        let file = fs::File::create(&large).expect("large");
+        file.set_len(FILE_CAP + 1).expect("large");
+        assert_eq!(found(), None);
+        fs::remove_file(large).expect("remove");
         symlink("SKILL.md", dir.join("link")).expect("link");
         assert_eq!(found(), None);
     }
