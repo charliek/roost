@@ -822,19 +822,31 @@ impl Aside {
 
     /// Delete a moved directory, and in it only `entries`. A program that
     /// still has it open can add a file after the last look, and the
-    /// directory that holds such a file is not empty, so both stay.
+    /// directory that holds such a file is not empty, so both stay. Nothing
+    /// swapped for a link since then is followed out of it either.
     fn discard_checked(&self, entries: &Entries) -> io::Result<()> {
-        let gone = |removed: io::Result<()>| match removed {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
+        use rustix::fs::{open, openat, unlinkat, AtFlags, Mode, OFlags};
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let root = open(&self.path, flags, Mode::empty())?;
         for (rel, kind) in entries.iter().rev() {
-            let path = self.path.join(rel);
-            gone(if kind.is_dir() {
-                fs::remove_dir(path)
+            let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
+                continue;
+            };
+            let kind = if kind.is_dir() {
+                AtFlags::REMOVEDIR
             } else {
-                fs::remove_file(path)
-            })?;
+                AtFlags::empty()
+            };
+            parent
+                .iter()
+                .try_fold(root.try_clone()?, |dir, part| {
+                    openat(&dir, part, flags, Mode::empty())
+                })
+                .and_then(|dir| unlinkat(&dir, name, kind))
+                .or_else(|e| match e {
+                    rustix::io::Errno::NOENT => Ok(()),
+                    e => Err(e),
+                })?;
         }
         fs::remove_dir(&self.path)?;
         fs::remove_dir(&self.holder)

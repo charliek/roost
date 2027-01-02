@@ -4049,6 +4049,7 @@ dependencies = [
  "roost-agent-install",
  "roost-ipc",
  "roost-ui-model",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",

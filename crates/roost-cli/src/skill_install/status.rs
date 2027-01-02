@@ -653,6 +653,34 @@ mod tests {
         }
     }
 
+    /// Nor does a link that took a folder's place lead out of the copy.
+    #[test]
+    fn a_folder_swapped_for_a_link_is_not_followed() {
+        let (_scratch, home) = home();
+        let env = env(&home);
+        install(&env);
+        let theirs = home.join("theirs");
+        fs::create_dir(&theirs).expect("theirs");
+        fs::write(theirs.join("a.md"), "theirs").expect("theirs");
+        let dir = home.join(".agents/skills/roost");
+        let gone = uninstall(&UninstallArgs::default(), &env, &|from| {
+            if from != dir {
+                let held = names(&home.join(".agents"));
+                let held = held.iter().find(|name| *name != "skills").expect("held");
+                let references = home.join(".agents").join(held).join("entry/references");
+                fs::remove_dir_all(&references)?;
+                symlink(&theirs, references)?;
+            }
+            Ok(())
+        })
+        .expect("uninstall");
+        assert!(gone.note.is_some());
+        assert_eq!(
+            fs::read_to_string(theirs.join("a.md")).expect("kept"),
+            "theirs"
+        );
+    }
+
     #[test]
     fn the_claude_config_dir_is_where_the_link_is_looked_for() {
         let (_scratch, home) = home();

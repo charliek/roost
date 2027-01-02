@@ -44,6 +44,9 @@ sha2       = { workspace = true }
 # `access(2)`, for "can *this* user execute that file?" when locating the
 # roost-session binary. A permission-bit read cannot answer that.
 libc       = "0.2"
+# `unlinkat(2)` through directories opened without following a link, for
+# `skill uninstall`. Already in the workspace graph through tempfile.
+rustix     = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 # `skill install`'s tests run in throwaway homes; already in the workspace
