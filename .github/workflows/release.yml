@@ -13,6 +13,8 @@ name: Release
 #   * roost-session-<version>-darwin-arm64 + .sha256  (the same, for a Mac
 #       host: the copy Roost.app bundles, so an SSH client on Linux can
 #       install onto a Mac — a Mac client sends its own bundled copy)
+#   * checksums.txt                             (SHA-256 of the DMG, the
+#       packages and the standalone binaries, sha256sum format)
 # then fires repository_dispatch at charliek/apt-charliek so the .deb lands in
 # the apt repo. The build-deps / ghostty-cache patterns mirror ci.yml.
 #
@@ -23,7 +25,7 @@ name: Release
 #   (Gatekeeper requires right-click → Open).
 #
 # The Release is created as a DRAFT and stays one until `publish-release`
-#   flips it, after tools/release/check_assets.py confirms all nine assets
+#   flips it, after tools/release/check_assets.py confirms all twelve assets
 #   above are attached, plausibly sized and named for the tag, and nothing
 #   else is. Publishing up front let two things go wrong: a failed build
 #   left a public, empty release behind, and apt-charliek could consume
@@ -844,12 +846,23 @@ jobs:
             exit 1
           fi
 
+          # checksums.txt covers the files as the draft holds them, under the
+          # names GitHub stored, so it is made here, once every build has
+          # uploaded. Before the assertion, so that covers it too; a re-run
+          # replaces it. The .sha256 sidecars are checksums already.
+          dir="$(mktemp -d)"
+          gh release download "${tag}" --dir "${dir}"
+          rm -f "${dir}/checksums.txt" "${dir}"/*.sha256
+          (cd "${dir}" && LC_ALL=C && sha256sum -- *) > "${RUNNER_TEMP}/checksums.txt"
+          cat "${RUNNER_TEMP}/checksums.txt"
+          gh release upload "${tag}" "${RUNNER_TEMP}/checksums.txt" --clobber
+
           assets="$(gh release view "${tag}" --json assets \
             -q '.assets[] | [.name, (.size|tostring)] | @tsv')"
           echo "assets currently on the ${tag} draft:"
           printf '%s\n' "${assets}"
 
-          # Exactly the nine assets, plausibly sized, named for this tag, and
+          # Exactly the twelve assets, plausibly sized, named for this tag, and
           # NOTHING ELSE — the rules and their reasons live in the script. The
           # `#Display Label` suffix on the upload steps only sets the Release
           # page's label; the filename is what apt-charliek globs and what the

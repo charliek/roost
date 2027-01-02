@@ -10,18 +10,20 @@ holds exactly one of each expected asset, each plausibly sized, and nothing
 else; otherwise prints one `::error::` line per problem and exits 1.
 `release.yml`'s `publish-release` runs it before the irreversible publish.
 
-The eleven assets: the two `.deb`s, the two Arch `.pkg.tar.zst`s,
-`Roost-<ver>.dmg`, and a standalone `roost-session` binary per published
+The twelve assets: the two `.deb`s, the two Arch `.pkg.tar.zst`s,
+`Roost-<ver>.dmg`, a standalone `roost-session` binary per published
 platform with its `.sha256` sidecar (the bootstrap install rung fetches
 those two directly — `crates/roost-ipc/src/bootstrap.rs`,
-`asset_name`/`checksum_name`).
+`asset_name`/`checksum_name`), and `checksums.txt`, the SHA-256 of
+everything but the sidecars.
 
-Two size floors. The eight binaries and packages must be at least 1 MiB:
+Three size floors. The eight binaries and packages must be at least 1 MiB:
 every one is multi-megabyte, and a truncated upload lands above zero, so
 "non-empty" would wave through exactly the corruption worth catching. A
 sidecar's floor is the smallest record its reader accepts — 64 hex digits,
 a separator, and the asset's file name (`parse_checksum_file` rejects a
 bare hash) — so a sidecar the feature cannot use is never published.
+`checksums.txt`'s is one `sha256sum` line for each of the eight.
 
 GitHub rewrites an uploaded file name, replacing anything outside
 `[A-Za-z0-9._-]` with a dot, so the `~` nfpm puts in a prerelease Debian
@@ -70,6 +72,7 @@ def expected_assets(tag: str) -> dict[str, int]:
     for platform in SESSION_PLATFORMS:
         asset = f"roost-session-{ver}-{platform}"
         floors[sanitize(f"{asset}.sha256")] = 64 + 1 + len(asset)
+    floors["checksums.txt"] = sum(64 + 2 + len(sanitize(name)) + 1 for name in artifacts)
     return floors
 
 
