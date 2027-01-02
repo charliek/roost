@@ -819,6 +819,38 @@ impl Aside {
     fn discard(&self) -> io::Result<()> {
         fs::remove_dir_all(&self.holder)
     }
+
+    /// Delete a moved directory, and in it only `entries`. A program that
+    /// still has it open can add a file after the last look, and the
+    /// directory that holds such a file is not empty, so both stay. Nothing
+    /// swapped for a link since then is followed out of it either.
+    fn discard_checked(&self, entries: &Entries) -> io::Result<()> {
+        use rustix::fs::{open, openat, unlinkat, AtFlags, Mode, OFlags};
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let root = open(&self.path, flags, Mode::empty())?;
+        for (rel, kind) in entries.iter().rev() {
+            let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
+                continue;
+            };
+            let kind = if kind.is_dir() {
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            parent
+                .iter()
+                .try_fold(root.try_clone()?, |dir, part| {
+                    openat(&dir, part, flags, Mode::empty())
+                })
+                .and_then(|dir| unlinkat(&dir, name, kind))
+                .or_else(|e| match e {
+                    rustix::io::Errno::NOENT => Ok(()),
+                    e => Err(e),
+                })?;
+        }
+        fs::remove_dir(&self.path)?;
+        fs::remove_dir(&self.holder)
+    }
 }
 
 fn write_stage(stage: &Path, files: &[(&str, &str)], marker: &str) -> Result<(), CliError> {
@@ -885,8 +917,11 @@ fn plain_relative(path: &str) -> bool {
         && !path.is_empty()
 }
 
+/// Paths in a directory, each after the directory that holds it.
+type Entries = Vec<(PathBuf, fs::FileType)>;
+
 /// Every entry under `root`, relative to it, without following a link.
-fn walk(root: &Path, rel: &Path, found: &mut Vec<(PathBuf, fs::FileType)>) -> io::Result<()> {
+fn walk(root: &Path, rel: &Path, found: &mut Entries) -> io::Result<()> {
     for entry in fs::read_dir(root.join(rel))? {
         let entry = entry?;
         let path = rel.join(entry.file_name());
