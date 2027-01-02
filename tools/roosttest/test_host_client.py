@@ -2679,11 +2679,11 @@ def test_a_session_resolves_the_config_the_ui_wrote_however_it_was_launched(sess
     start_session(session_env, ROOST_AGENT_HOOKS_FORCE="1")
 
     sessionlib.wait_until(
-        lambda: jail.read_integration() == "-claude, codex, -grok, -opencode",
+        lambda: jail.read_integration() == "-claude, codex, -grok, -opencode"
+        and jail.read_key() == "off",
         5.0,
         "the $HOME-resolved session's retire to carry the new key over",
     )
-    assert jail.read_key() == "off"
 
 
 # ---------------------------------------------------------------------------
