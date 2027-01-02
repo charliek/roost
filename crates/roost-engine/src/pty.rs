@@ -1412,10 +1412,14 @@ impl PtySupervisor {
             dup_master(master_fd).context("dup master for the password poller")?,
         ));
         let password_watch_fd = Arc::downgrade(&password_fd);
-        let writer = AsyncFd::with_interest(
-            dup_master(master_fd).context("dup master for writer")?,
-            Interest::WRITABLE,
-        )
+        // SAFETY: the `AsyncFd` owns this `File`, which keeps its one
+        // descriptor open until it is dropped; nothing swaps it out.
+        let writer = unsafe {
+            AsyncFd::register_with_interest(
+                dup_master(master_fd).context("dup master for writer")?,
+                Interest::WRITABLE,
+            )
+        }
         .context("register master writer with the reactor")?;
         // Kept for its drop, never written to: portable-pty sends `\n`
         // + VEOF to the child when this handle drops, the only EOF a
@@ -4026,9 +4030,11 @@ mod tests {
         let master_fd = master.as_raw_fd();
 
         set_nonblocking(master_fd).expect("O_NONBLOCK");
-        let writer =
-            AsyncFd::with_interest(dup_master(master_fd).expect("dup"), Interest::WRITABLE)
-                .expect("register");
+        // SAFETY: as in `spawn`: the `AsyncFd` owns the `File`.
+        let writer = unsafe {
+            AsyncFd::register_with_interest(dup_master(master_fd).expect("dup"), Interest::WRITABLE)
+        }
+        .expect("register");
 
         // Non-canonical, so the input buffer fills instead of the line
         // discipline discarding past one line.

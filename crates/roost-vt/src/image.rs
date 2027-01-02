@@ -127,14 +127,9 @@ fn decode(png: &[u8], allocator: *const sys::GhosttyAllocator) -> Option<Decoded
             let frame = reader.next_frame(&mut gray).ok()?;
             whole(&frame, width, height, gray_len)?;
             let mut pixels = Pixels::alloc(allocator, len)?;
-            for (rgba, ga) in pixels
-                .bytes_mut()
-                .chunks_exact_mut(4)
-                .zip(gray.chunks_exact(2))
-            {
-                if let &[g, a] = ga {
-                    rgba.copy_from_slice(&[g, g, g, a]);
-                }
+            let rgba = pixels.bytes_mut().as_chunks_mut::<4>().0;
+            for (rgba, &[g, a]) in rgba.iter_mut().zip(gray.as_chunks::<2>().0) {
+                *rgba = [g, g, g, a];
             }
             pixels
         }

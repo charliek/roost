@@ -137,7 +137,7 @@ pub struct ResizePayload {
 impl ResizePayload {
     pub fn encode(self) -> [u8; RESIZE_PAYLOAD_LEN] {
         let mut payload = [0u8; RESIZE_PAYLOAD_LEN];
-        for (slot, value) in payload[..8].chunks_exact_mut(2).zip([
+        for (slot, value) in payload[..8].as_chunks_mut::<2>().0.iter_mut().zip([
             self.cols,
             self.rows,
             self.cell_w_px,
