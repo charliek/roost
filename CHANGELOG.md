@@ -9,6 +9,28 @@ builds the DMG + `.deb`s and publishes to the apt repo. Bump
 `[workspace.package].version` in `Cargo.toml` to match before tagging (the
 release workflow asserts they agree).
 
+## v0.2.3 — 2027-01-01
+
+_`roostctl` can check and remove its installed skill. The app itself is
+unchanged._
+
+### Added
+
+- **`roostctl skill status`** (#756) — says whether the installed copy is
+  missing, managed or someone else's, whether it was edited since roostctl
+  wrote it, and whether it is behind this roostctl. `--json` adds the commands
+  that update and remove it.
+- **`roostctl skill uninstall`** (#756, #757) — removes the copy and its Claude
+  Code link. An edited copy needs `--force`, which also removes one with files
+  it can't read; a copy roostctl didn't write always stays. Without `--force`
+  it deletes only what it checked, so a file added meanwhile is kept.
+
+### Changed
+
+- **`.roostctl-managed` marker** (#756) — gains a last line, a SHA-256 over the
+  skill's files. `roostctl skill install` adds it to an older copy, which then
+  reads as updated.
+
 ## v0.2.2 — 2026-12-20
 
 _Align `roostctl skill install` and repo contributor skills with the shared CLI
