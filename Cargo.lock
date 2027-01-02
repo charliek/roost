@@ -4014,7 +4014,7 @@ dependencies = [
 
 [[package]]
 name = "roost-agent"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "roost-ipc",
  "serde_json",
@@ -4023,7 +4023,7 @@ dependencies = [
 
 [[package]]
 name = "roost-agent-install"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "roost-agent",
  "roost-ipc",
@@ -4039,7 +4039,7 @@ dependencies = [
 
 [[package]]
 name = "roost-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -4061,7 +4061,7 @@ dependencies = [
 
 [[package]]
 name = "roost-client"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "futures",
  "roost-engine",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "roost-engine"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "futures",
@@ -4099,7 +4099,7 @@ dependencies = [
 
 [[package]]
 name = "roost-iced"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4136,7 +4136,7 @@ dependencies = [
 
 [[package]]
 name = "roost-ipc"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -4154,7 +4154,7 @@ dependencies = [
 
 [[package]]
 name = "roost-mobile"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -4176,14 +4176,14 @@ dependencies = [
 
 [[package]]
 name = "roost-osc"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64",
 ]
 
 [[package]]
 name = "roost-session"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -4206,7 +4206,7 @@ dependencies = [
 
 [[package]]
 name = "roost-ssh"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "futures",
@@ -4226,7 +4226,7 @@ dependencies = [
 
 [[package]]
 name = "roost-ui-model"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bitflags 2.11.1",
  "roost-agent",
@@ -4241,14 +4241,14 @@ dependencies = [
 
 [[package]]
 name = "roost-url"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "regex",
 ]
 
 [[package]]
 name = "roost-vt"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64",
  "bindgen",
