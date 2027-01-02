@@ -905,7 +905,7 @@ pub fn parse_identity_pairs(
         ));
     }
     let mut pairs = Vec::with_capacity(fields.len() / 2);
-    for (pair, candidate) in fields.chunks_exact(2).zip(candidates) {
+    for (pair, candidate) in fields.as_chunks::<2>().0.iter().zip(candidates) {
         if pair[0] != *candidate {
             return Err(BootstrapError::Probe(format!(
                 "its identity answer named {:?} where {candidate:?} was asked about",

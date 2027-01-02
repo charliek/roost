@@ -762,8 +762,9 @@ mod tests {
         let (width, height, rgba) = decode_png_rgba(&png).expect("decode");
         assert_eq!((width, height), (4, 2));
         assert_eq!(rgba.len(), 4 * 2 * 4);
-        for (pixel, source) in rgba.chunks_exact(4).zip(rgb.chunks_exact(3)) {
-            assert_eq!(&pixel[..3], source);
+        let pixels = rgba.as_chunks::<4>().0.iter();
+        for (pixel, source) in pixels.zip(rgb.as_chunks::<3>().0) {
+            assert_eq!(pixel[..3], source[..]);
             assert_eq!(pixel[3], 0xff);
         }
     }

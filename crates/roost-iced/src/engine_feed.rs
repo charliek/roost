@@ -522,8 +522,6 @@ pub(crate) async fn pump_ui_requests(
 
 #[cfg(test)]
 mod tests {
-    use std::hash::Hasher as _;
-
     use iced::advanced::subscription;
     use iced::futures::{Stream, StreamExt};
 

@@ -3505,7 +3505,7 @@ mod tests {
     /// `None`, which is the `Err` this reads.
     fn armed(skips: &AtomicUsize) -> bool {
         skips
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |skips| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |skips| {
                 skips.checked_sub(1)
             })
             .is_err()
@@ -3817,7 +3817,7 @@ mod tests {
                 if self.hang_up_on == Some(op.as_str())
                     && self
                         .hang_ups
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
                             left.checked_sub(1)
                         })
                         .is_ok()

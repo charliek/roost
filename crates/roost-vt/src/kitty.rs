@@ -259,7 +259,12 @@ fn rgba_from(format: ImageFormat, data: &[u8]) -> Vec<u8> {
 
 fn widen(data: &[u8], bpp: usize, pixel: impl Fn(&[u8]) -> [u8; 4]) -> Vec<u8> {
     let mut out = vec![0; data.len() / bpp * 4];
-    for (dst, src) in out.chunks_exact_mut(4).zip(data.chunks_exact(bpp)) {
+    for (dst, src) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(data.chunks_exact(bpp))
+    {
         dst.copy_from_slice(&pixel(src));
     }
     out

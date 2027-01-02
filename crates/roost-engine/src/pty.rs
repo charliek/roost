@@ -4032,10 +4032,7 @@ mod tests {
         set_nonblocking(master_fd).expect("O_NONBLOCK");
         // SAFETY: as in `spawn`: the `AsyncFd` owns the `File`.
         let writer = unsafe {
-            AsyncFd::register_with_interest(
-                dup_master(master_fd).expect("dup"),
-                Interest::WRITABLE,
-            )
+            AsyncFd::register_with_interest(dup_master(master_fd).expect("dup"), Interest::WRITABLE)
         }
         .expect("register");
 
