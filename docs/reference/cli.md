@@ -46,7 +46,7 @@ roostctl [--socket <PATH>] [--target <mac|linux|iced|session>] [--json] <COMMAND
 | `session start` / `stop` / `status` | Start, stop, or inspect the headless `roost-session` daemon |
 | `cli install` / `repair` / `uninstall` / `status` | Link this `roostctl` onto `PATH` for terminals outside Roost (macOS), or take the link away |
 | `rpc <op> [params]` | Call any IPC op directly by name, bypassing every named verb |
-| `skill show` / `install` | Print the agent skill (`skills/roost/SKILL.md`) or one of its reference files, or install it where agents look (`~/.agents/skills/roost/`) |
+| `skill show` / `install` / `status` / `uninstall` | Print the agent skill (`skills/roost/SKILL.md`) or one of its reference files, install it where agents look (`~/.agents/skills/roost/`), say what is installed there, or remove it |
 | `schema` | Print the wire's JSON Schema bundle (`docs/reference/api/roost-ipc.schema.json`), byte for byte |
 
 `--socket` overrides `ROOST_SOCKET`; one of the two must resolve to the running UI's socket. A
@@ -120,6 +120,8 @@ stdout:
 | `events` | Not affected either: always one JSON line per event — see [`events`](#events) |
 | `skill show` | `{"topic", "format": "markdown", "content"}` — the same file it prints without the flag, `topic` naming it; see [`skill`](#skill) |
 | `skill install` | `{"skill", "version", "scope", "status", "dir", "link"?, "target"?, "files", "note"?}` — see [`skill install`](#skill-install) |
+| `skill status` | `{"cli", "version", "scope", "skills", "update", "remove"}` — see [`skill status`](#skill-status) |
+| `skill uninstall` | `{"cli", "version", "scope", "skills", "note"?}` — see [`skill uninstall`](#skill-uninstall) |
 | bare `skill` | Nothing: it prints help, which has no JSON form, so `skill --json` is a `usage` error naming `skill show --json` |
 | `schema` | Not affected by the flag at all: the printed file already is JSON — see [`schema`](#schema) |
 
@@ -1352,12 +1354,14 @@ roostctl skill install              # ~/.agents/skills/roost + a link in ~/.clau
 roostctl skill install --no-claude  # ~/.agents/skills/roost only
 roostctl skill install --project    # ./.agents/skills/roost only
 roostctl skill install --project --claude  # also link in ./.claude/skills
+roostctl skill status               # installed? edited? out of date?
+roostctl skill uninstall            # remove the copy and its link
 ```
 
 Bare `roostctl skill` prints its help and exits 0. That is the one
 command group where a bare call is not a `usage` error (see [Exit
 codes](#exit-codes)), because the convention says so for every CLI that
-ships a skill: an agent that runs it learns the two verbs in one step.
+ships a skill: an agent that runs it learns the verbs in one step.
 `roostctl skill --json` with no subcommand is `usage` (exit 2), pointing
 at `skill show --json`. An unknown subcommand is `usage` with one fixed
 message that does not repeat the word given.
@@ -1416,7 +1420,10 @@ removes the empty Claude directories it created and leaves the shared
 
 The directory holds every file of the skill plus `.roostctl-managed`, a
 marker whose first line is `managed by roostctl skill install
-(<version>)` and whose other lines list the files that install wrote.
+(<version>)`, whose next lines list the files that install wrote, and
+whose last is `files sha256 (<hex>)`, a fingerprint of those files that
+[`skill status`](#skill-status) compares them with. Copies written before
+the fingerprint are still recognized.
 The marker is how a later run tells its own copy from yours:
 
 - A missing or empty directory is installed without `--force`. One with
@@ -1487,6 +1494,60 @@ the installed skill in place until you run this command again.
 Inside a Roost tab Claude Code needs none of this: its Roost plugin
 carries the skill, and the [Agent Skill](../guides/agent-skill.md)
 guide says when to pass `--no-claude`.
+
+### `skill status`
+
+```bash
+roostctl skill status [--project] [--json]
+```
+
+Says whether the skill is installed, which version wrote it, and whether
+it was edited or is outdated. It reads the same places as
+[`skill install`](#skill-install) and changes nothing. It exits 0
+whatever it finds, and 1 only when it cannot look.
+
+`--json` prints the object that every CLI with a skill prints, so another
+program can read them all the same way:
+
+| Field | Meaning |
+|---|---|
+| `cli` | `roostctl` |
+| `version` | This `roostctl`'s version |
+| `scope` | `user` or `project` |
+| `skills` | One entry, with the fields below |
+| `update` | The command that brings the copy up to date, as an array. It keeps the scope and leaves the Claude Code link as it is |
+| `remove` | The command that removes it, as an array |
+
+| Entry field | Meaning |
+|---|---|
+| `skill` | `roost` |
+| `state` | `managed` (it has roostctl's marker), `missing`, or `unmanaged` (something else is there) |
+| `dir` | The skill directory, absolute |
+| `link` | The Claude Code link, when it leads to `dir` |
+| `installed_version` | The version that wrote the copy. Only when managed, like the next two |
+| `edited` | Whether the files differ from what was written. `null` when a copy from before the fingerprint differs from this version's files, because nothing shows whose change that is |
+| `outdated` | Whether this version ships other files. A new version with the same files is not outdated |
+
+### `skill uninstall`
+
+```bash
+roostctl skill uninstall [--project] [--force] [--json]
+```
+
+Removes the installed copy and the Claude Code link that leads to it, or
+to where it was. A link that leads anywhere else stays. It refuses (exit
+1) a copy that was edited, or may have been, unless `--force` is given,
+and always refuses one that roostctl did not write. Nothing to remove is
+a success.
+
+Both are checked before anything changes, moved out of the directories
+agents read, and checked again before they are deleted. A failure on the
+way puts both back.
+
+`--json` prints `cli`, `version`, `scope` and `skills`. Its one entry has
+`skill`, `status` (`removed` or `absent`), `dir`, and `link` when a link
+was removed. `note` names anything that could not be deleted after the
+move.
 
 ## `schema`
 
@@ -1735,7 +1796,7 @@ failed), the line is a JSON envelope instead:
 | 1 | *the server's own* | The server refused the request; its code is passed through verbatim (`not-found`, `invalid-param`, `unknown-op`, …) |
 | 1 | `unsupported` | This server does not serve an op the command needs |
 | 1 | `checks-failed` | `doctor` found a failing check; the report itself is on stdout |
-| 1 | `failed` | Something on this machine outside the wire: a file that could not be written, a binary that could not be found, an unset `$HOME`, stdout that could not be written for a reason other than its reader closing, or [`skill install`](#skill-install) refusing to replace what it did not write |
+| 1 | `failed` | Something on this machine outside the wire: a file that could not be written, a binary that could not be found, an unset `$HOME`, stdout that could not be written for a reason other than its reader closing, or [`skill install`](#skill-install) refusing to replace what it did not write, or [`skill uninstall`](#skill-uninstall) refusing to remove it |
 | 1 | `blocked` | `tab prompt` found the tab waiting on a person (a permission, trust or question block) or at a password prompt and wrote nothing; `--force` writes anyway. CLI-local: no server answers this code |
 | 1 | `closed` | `tab prompt`'s tab went away after at least the prompt's text was written. A server's `not-found` from `tab prompt` means nothing was. CLI-local: no server answers this code |
 | 3 | `not-running` | `session status` found no session running |

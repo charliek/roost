@@ -360,3 +360,209 @@ fn a_marketplace_install_gets_the_duplicate_skill_advisory() {
     assert_exit(&output, 0);
     assert_eq!(stderr(&output), format!("roostctl: note: {note}\n"));
 }
+
+/// `skill <verb> --json`, and its one entry in `skills`.
+fn skill_entry(world: &World, verb: &str, flags: &[&str]) -> (Value, Value) {
+    let output = world.roostctl(&[&["skill", verb, "--json"][..], flags].concat());
+    assert_exit(&output, 0);
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+    let result = json(&stdout(&output));
+    assert_eq!(result["cli"], "roostctl");
+    assert_eq!(result["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(result["skills"].as_array().expect("skills").len(), 1);
+    let entry = result["skills"][0].clone();
+    assert_eq!(entry["skill"], "roost");
+    (result, entry)
+}
+
+fn refuses_uninstall(world: &World, flags: &[&str], why: &str) {
+    let output = world.roostctl(&[&["skill", "uninstall", "--json"][..], flags].concat());
+    assert_exit(&output, 1);
+    let message = json_error(&output, "failed");
+    assert!(message.contains(why), "{message}");
+}
+
+#[test]
+fn status_tells_edited_from_outdated() {
+    let world = World::new();
+    let states = |edited: Value, outdated: bool| {
+        let (_, entry) = skill_entry(&world, "status", &[]);
+        assert_eq!(entry["state"], "managed");
+        assert_eq!(
+            (&entry["edited"], &entry["outdated"]),
+            (&edited, &Value::from(outdated))
+        );
+        entry
+    };
+    let (report, entry) = skill_entry(&world, "status", &[]);
+    assert_eq!(
+        keys(&report),
+        ["cli", "remove", "scope", "skills", "update", "version"]
+    );
+    assert_eq!(keys(&entry), ["dir", "skill", "state"]);
+    assert_eq!(entry["state"], "missing");
+    assert_eq!(report["scope"], "user");
+    assert_eq!(
+        report["update"],
+        Value::from(vec!["roostctl", "skill", "install"])
+    );
+    assert_eq!(
+        report["remove"],
+        Value::from(vec!["roostctl", "skill", "uninstall"])
+    );
+    assert!(!world.home.join(".agents").exists());
+
+    let installed = json(&stdout(&world.roostctl(&["skill", "install", "--json"])));
+    let entry = states(false.into(), false);
+    for field in ["dir", "link"] {
+        assert_eq!(entry[field], installed[field]);
+    }
+    assert_eq!(entry["installed_version"], installed["version"]);
+
+    let dir = world.home.join(".agents/skills/roost");
+    let (file, marker) = (dir.join("SKILL.md"), dir.join(".roostctl-managed"));
+    std::fs::write(&file, "mine").expect("edit");
+    states(true.into(), false);
+    let output = world.roostctl(&["skill", "status"]);
+    assert_exit(&output, 0);
+    assert!(stdout(&output).contains(", edited\n"));
+    std::fs::remove_file(&file).expect("remove");
+    states(true.into(), false);
+    std::fs::write(&file, skill_md()).expect("undo");
+    std::fs::write(dir.join("mine"), "").expect("add");
+    states(true.into(), false);
+    std::fs::remove_file(dir.join("mine")).expect("undo");
+    states(false.into(), false);
+
+    // Another version's files, as it wrote them.
+    std::fs::remove_dir_all(&dir).expect("remove");
+    std::fs::create_dir_all(dir.join("references")).expect("older copy");
+    std::fs::write(&file, "hello\n").expect("skill");
+    std::fs::write(dir.join("references/a.md"), "world\n").expect("reference");
+    let older = "managed by roostctl skill install (0.0.1)\nSKILL.md\nreferences/a.md\n";
+    let sum = "fbd45a481ea0fd73ae4a10f6ad7ecec299c21f96c1cd2a0f27bdb5cf9bfaa297";
+    std::fs::write(&marker, format!("{older}files sha256 ({sum})\n")).expect("marker");
+    assert_eq!(states(false.into(), true)["installed_version"], "0.0.1");
+
+    // A marker from before the fingerprint.
+    std::fs::write(&marker, older).expect("marker");
+    states(Value::Null, true);
+
+    std::fs::remove_file(world.home.join(".claude/skills/roost")).expect("unlink");
+    let (report, entry) = skill_entry(&world, "status", &[]);
+    assert!(entry.get("link").is_none());
+    assert_eq!(report["update"][3], "--no-claude");
+    std::fs::remove_file(&marker).expect("remove");
+    let (_, entry) = skill_entry(&world, "status", &[]);
+    assert_eq!(entry["state"], "unmanaged");
+    assert!(entry.get("edited").is_none());
+}
+
+#[test]
+fn project_status_and_uninstall_stay_in_the_project() {
+    let world = World::new();
+    let install = |flags: &[&str]| {
+        assert_exit(
+            &world.roostctl(&[&["skill", "install"][..], flags].concat()),
+            0,
+        );
+    };
+    let dir = world.cwd.join(".agents/skills/roost");
+    install(&["--project", "--claude"]);
+    let (report, _) = skill_entry(&world, "status", &["--project"]);
+    assert_eq!(report["scope"], "project");
+    assert_eq!(
+        report["update"],
+        Value::from(vec![
+            "roostctl",
+            "skill",
+            "install",
+            "--project",
+            "--claude"
+        ])
+    );
+    assert_eq!(report["remove"][3], "--project");
+    let (_, gone) = skill_entry(&world, "uninstall", &["--project"]);
+    assert_eq!(gone["status"], "removed");
+    assert!(!dir.exists());
+    assert!(std::fs::symlink_metadata(world.cwd.join(".claude/skills/roost")).is_err());
+
+    // Without the link, install never looks at .claude. Neither may these
+    // fail on it, nor follow it out of the project.
+    std::fs::remove_dir_all(world.cwd.join(".claude")).expect("remove");
+    let outside = world.home.join("outside");
+    std::fs::create_dir_all(outside.join("skills")).expect("outside");
+    let theirs = outside.join("skills/roost");
+    std::os::unix::fs::symlink(&dir, &theirs).expect("their link");
+    std::os::unix::fs::symlink(&outside, world.cwd.join(".claude")).expect("link");
+    install(&["--project"]);
+    let (_, entry) = skill_entry(&world, "status", &["--project"]);
+    assert_eq!(entry["state"], "managed");
+    assert!(entry.get("link").is_none());
+    skill_entry(&world, "uninstall", &["--project"]);
+    assert!(!dir.exists() && theirs.is_symlink());
+}
+
+#[test]
+fn uninstall_removes_only_what_roostctl_wrote() {
+    let world = World::new();
+    let install = |flags: &[&str]| {
+        assert_exit(
+            &world.roostctl(&[&["skill", "install"][..], flags].concat()),
+            0,
+        );
+    };
+    let dir = world.home.join(".agents/skills/roost");
+    let link = world.home.join(".claude/skills/roost");
+    let gone = |flags: &[&str], status: &str| {
+        let (_, entry) = skill_entry(&world, "uninstall", flags);
+        assert_eq!(entry["status"], status);
+        assert!(std::fs::symlink_metadata(&dir).is_err());
+        for root in [".agents", ".claude"] {
+            if let Ok(left) = std::fs::read_dir(world.home.join(root)) {
+                assert_eq!(left.count(), 1, "only skills in {root}");
+            }
+        }
+        entry
+    };
+    gone(&[], "absent");
+    assert!(!world.home.join(".agents").exists());
+
+    install(&[]);
+    assert_eq!(gone(&[], "removed")["link"], link.to_str().expect("UTF-8"));
+    assert!(std::fs::symlink_metadata(&link).is_err());
+
+    // A link to where the copy was is still ours. One that leads elsewhere
+    // is not.
+    install(&[]);
+    std::fs::remove_dir_all(&dir).expect("remove");
+    assert_eq!(gone(&[], "removed")["link"], link.to_str().expect("UTF-8"));
+    install(&["--no-claude"]);
+    std::os::unix::fs::symlink(&world.home, &link).expect("foreign link");
+    assert!(gone(&[], "removed").get("link").is_none());
+    assert_eq!(std::fs::read_link(&link).expect("kept"), world.home);
+    std::fs::remove_file(&link).expect("remove");
+
+    install(&[]);
+    let file = dir.join("SKILL.md");
+    std::fs::write(&file, "mine").expect("edit");
+    refuses_uninstall(&world, &[], "was edited");
+    assert_eq!(
+        std::fs::read_to_string(link.join("SKILL.md")).expect("kept"),
+        "mine"
+    );
+    std::fs::write(
+        dir.join(".roostctl-managed"),
+        "managed by roostctl skill install (0.0.1)\nSKILL.md\n",
+    )
+    .expect("marker");
+    refuses_uninstall(&world, &[], "may have been edited");
+    gone(&["--force"], "removed");
+
+    std::fs::create_dir_all(&dir).expect("their skill");
+    std::fs::write(&file, "theirs").expect("their skill");
+    for flags in [&[][..], &["--force"]] {
+        refuses_uninstall(&world, flags, "not written by roostctl");
+    }
+    assert_eq!(std::fs::read_to_string(&file).expect("kept"), "theirs");
+}

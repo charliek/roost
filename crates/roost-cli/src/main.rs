@@ -41,7 +41,7 @@
 //!   roostctl host {add,list,remove,connect,disconnect}
 //!     add: --label, --target, [--verify]; the last three: --id
 //!   roostctl rpc <op> [params]
-//!   roostctl skill {show [REFERENCE],install}
+//!   roostctl skill {show [REFERENCE],install,status,uninstall}
 //!
 //! `--json` is global: every verb but the two hooks prints one JSON
 //! document with it, and every failure goes through [`CliError`]'s one
@@ -590,6 +590,25 @@ enum SkillCmd {
     /// `{skill, version, scope, status, dir, link?, target?, files, note?}`,
     /// `status` being `installed`, `updated` or `unchanged`.
     Install(skill_install::Args),
+    /// Say whether the skill is installed, which version wrote it, and
+    /// whether it was edited or is outdated. Changes nothing, and exits 0
+    /// whatever it finds.
+    ///
+    /// `--json` prints `{cli, version, scope, skills, update, remove}`.
+    /// The one entry in `skills` has `skill`, `state` (`managed`,
+    /// `missing` or `unmanaged`), `dir`, `link?` and, when managed,
+    /// `installed_version`, `edited` (null when an older copy cannot tell)
+    /// and `outdated`. `update` and `remove` are the commands to run, as
+    /// arrays.
+    Status(skill_install::status::StatusArgs),
+    /// Remove the installed skill and the Claude Code link to it. Refuses
+    /// (exit 1) a copy that was edited unless `--force` is given, and one
+    /// that roostctl did not write always. Nothing to remove is a success.
+    ///
+    /// `--json` prints `{cli, version, scope, skills, note?}`, and the one
+    /// entry in `skills` has `skill`, `status` (`removed` or `absent`),
+    /// `dir` and `link?`.
+    Uninstall(skill_install::status::UninstallArgs),
     #[command(external_subcommand)]
     Unknown(Vec<OsString>),
 }
@@ -2054,8 +2073,8 @@ async fn run_on_ui(
 }
 
 const UNKNOWN_SKILL_VERB: &str =
-    "unknown `skill` subcommand; `roostctl skill show` prints the skill and \
-     `roostctl skill install` installs it";
+    "unknown `skill` subcommand; `roostctl skill` takes `show`, `install`, `status` and \
+     `uninstall`";
 
 fn run_skill(cmd: Option<SkillCmd>, json: bool) -> Result<i32, CliError> {
     match cmd {
@@ -2070,6 +2089,8 @@ fn run_skill(cmd: Option<SkillCmd>, json: bool) -> Result<i32, CliError> {
             write_skill(&mut std::io::stdout().lock(), json, topic, content)
         }
         Some(SkillCmd::Install(args)) => skill_install::run(&args, json),
+        Some(SkillCmd::Status(args)) => skill_install::status::run_status(&args, json),
+        Some(SkillCmd::Uninstall(args)) => skill_install::status::run_uninstall(&args, json),
         // External, so the word is never echoed back: an agent that
         // guesses a verb gets one fixed answer.
         Some(SkillCmd::Unknown(words)) => {
@@ -4441,6 +4462,8 @@ mod tests {
         &["rpc", "tab.list"],
         &["skill", "show"],
         &["skill", "install"],
+        &["skill", "status"],
+        &["skill", "uninstall"],
         &["schema"],
         &["doctor"],
     ];

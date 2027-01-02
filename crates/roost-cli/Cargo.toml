@@ -38,6 +38,8 @@ tracing-subscriber = { workspace = true }
 serde      = { version = "1.0", features = ["derive"] }
 serde_json = "1"
 base64     = "0.22"
+# The fingerprint in the marker that `skill install` writes.
+sha2       = { workspace = true }
 
 # `access(2)`, for "can *this* user execute that file?" when locating the
 # roost-session binary. A permission-bit read cannot answer that.
