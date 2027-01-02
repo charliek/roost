@@ -43,7 +43,7 @@ pub const MAX_ORIGIN_VALUE: usize = 256;
 /// its value: a value is a socket path or a client address.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OpenerValueError {
-    #[error("`{0}` is not a local opener variable ({})", LOCAL_SET.join(", "))]
+    #[error("`{0}` is not a local opener variable ({allowed})", allowed = LOCAL_SET.join(", "))]
     NotLocal(String),
     #[error("`{0}` contains a NUL byte")]
     Nul(String),

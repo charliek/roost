@@ -110,7 +110,7 @@ at, and the one the shell integration and agent hooks run.
 
 | Tool | Purpose | Pinned version |
 |---|---|---|
-| Rust | CLI + the iced UI | 1.97.1 (via `mise`) |
+| Rust | CLI + the iced UI | 1.101.0 (via `mise`) |
 | Zig | Builds `libghostty-vt` from the vendored Ghostty source | 0.17.x (via `mise`) |
 | Xcode Command Line Tools | Builds the Mac UI and bundle | macOS only |
 | `libclang-dev` + `pkg-config` | Build-time deps of the Rust UI's FFI bindings | Linux only |

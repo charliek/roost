@@ -6,7 +6,7 @@ Roost is one Rust workspace at `crates/` — `roost-ipc`, `roost-engine`, `roost
 
 | Tool | Use |
 |---|---|
-| `mise` | Provisions Rust 1.97.1 + Zig 0.17.x at the pinned versions |
+| `mise` | Provisions Rust 1.101.0 + Zig 0.17.x at the pinned versions |
 | Xcode Command Line Tools | Builds the Mac bundle (macOS) |
 | `libclang-dev` + `pkg-config` | Build-time deps of `roost-vt`'s FFI bindings (Linux) |
 | `uv` | Builds the documentation site and runs the E2E harness |
