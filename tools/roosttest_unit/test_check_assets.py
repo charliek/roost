@@ -38,6 +38,8 @@ def full_set(ver: str, deb_ver: str, arch_ver: str | None = None) -> list[tuple[
         name = f"roost-session-{ver}-{platform}"
         assets.append((name, 12 * MIB))
         assets.append((f"{name}.sha256", 64 + 2 + len(name) + 1))
+    hashed = [name for name, _ in assets if not name.endswith(".sha256")]
+    assets.append(("checksums.txt", sum(64 + 2 + len(name) + 1 for name in hashed)))
     return assets
 
 
@@ -70,9 +72,10 @@ class CheckAssetsTest(unittest.TestCase):
         self.assertIn("roost-1.2.3rc_2-1-aarch64.pkg.tar.zst", names)
         self.assertIn("roost-session-1.2.3-rc-2-linux-amd64", names)
 
-    def test_exactly_eleven_assets_and_no_iced_dmg(self):
+    def test_exactly_twelve_assets_and_no_iced_dmg(self):
         names = self.tool.expected_assets("v0.1.0")
-        self.assertEqual(len(names), 11)
+        self.assertEqual(len(names), 12)
+        self.assertIn("checksums.txt", names)
         self.assertIn("Roost-0.1.0.dmg", names)
         self.assertIn("roost-0.1.0-1-x86_64.pkg.tar.zst", names)
         self.assertIn("roost-0.1.0-1-aarch64.pkg.tar.zst", names)
@@ -113,6 +116,17 @@ class CheckAssetsTest(unittest.TestCase):
                 result = self.run_tool("v0.1.0", assets)
                 self.assertEqual(result.returncode, 0 if ok else 1, result.stdout)
 
+    def test_a_checksums_file_short_of_a_line_fails(self):
+        for ver, stored in (("0.1.0", "0.1.0"), ("0.1.0-rc1", "0.1.0.rc1")):
+            with self.subTest(ver=ver):
+                assets = full_set(ver, stored)
+                name, size = assets.pop()
+                self.assertEqual(name, "checksums.txt")
+                dropped = 64 + 2 + len(f"Roost-{ver}.dmg") + 1
+                result = self.run_tool(f"v{ver}", assets + [(name, size - dropped)])
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"checksums.txt on v{ver} is only", result.stdout)
+
     def test_an_unexpected_asset_fails(self):
         for stray in ("Roost-Iced-0.1.0.dmg", "roost_0.0.27_amd64.deb"):
             with self.subTest(stray=stray):
@@ -145,6 +159,8 @@ class CheckAssetsTest(unittest.TestCase):
         job = release.split("\n  publish-release:\n", 1)[1].split("\n  appcast:\n", 1)[0]
         self.assertIn("python3 tools/release/check_assets.py", job)
         self.assertIn("    needs: [linux, mac]\n", job)
+        # Uploaded before the check, so the check covers it.
+        self.assertLess(job.index("/checksums.txt\" --clobber"), job.index("check_assets.py \"${tag}\""))
 
 
 if __name__ == "__main__":

@@ -49,11 +49,13 @@ That's it. Everything else is automatic.
      confirms the app inside carries its own ticket. The "Append macOS
      first-launch note" step keeps the Gatekeeper bypass instructions on
      the Release body while the DMG is not notarized.
-   - **`publish-release`** — runs `tools/release/check_assets.py` over the
-     draft's assets (both `.deb`s, both Arch `.pkg.tar.zst`s, the DMG, the
-     three `roost-session` standalone binaries and their three `.sha256`
-     sidecars — eleven assets, one each, correctly named and sized, nothing
-     else), then flips the draft public. **This is the only irreversible step in the pipeline.**
+   - **`publish-release`** — uploads `checksums.txt`, the SHA-256 of each
+     binary and package on the draft, then runs
+     `tools/release/check_assets.py` over the draft's assets (both `.deb`s,
+     both Arch `.pkg.tar.zst`s, the DMG, the three `roost-session` standalone
+     binaries and their three `.sha256` sidecars, and `checksums.txt` —
+     twelve assets, one each, correctly named and sized, nothing else), then
+     flips the draft public. **This is the only irreversible step in the pipeline.**
    - `appcast` — append the signed Sparkle entry to `docs/appcast.xml` and
      bot-push it to main. Runs after publish because the enclosure URL it
      writes is a public `/releases/download/` link.
@@ -66,16 +68,17 @@ That's it. Everything else is automatic.
 ## Draft-until-complete, and how to recover
 
 The Release is created as a **draft** and stays one until `publish-release`
-has seen all **eleven** assets on it — an amd64 `.deb`, an arm64 `.deb`,
+has seen all **twelve** assets on it — an amd64 `.deb`, an arm64 `.deb`,
 an x86_64 `.pkg.tar.zst`, an aarch64 `.pkg.tar.zst`,
 `Roost-X.Y.Z.dmg`, a standalone `roost-session` binary per published
-platform (linux-amd64, linux-arm64, darwin-arm64), and that binary's
-`.sha256` checksum sidecar — each present exactly once, named for the tag,
+platform (linux-amd64, linux-arm64, darwin-arm64), that binary's
+`.sha256` checksum sidecar, and `checksums.txt` — each present exactly once, named for the tag,
 and plausibly sized, with nothing else on the draft. The eight
 binaries/packages need at least 1 MiB (a floor that catches truncated
 uploads plain non-emptiness would wave through); a sidecar's floor is the
 smallest `sha256sum` record its reader accepts (64 hex digits, a separator
-and the file name), so a real one is never mistaken for a truncated one.
+and the file name), so a real one is never mistaken for a truncated one;
+`checksums.txt` needs a full line for each of the eight.
 `tools/release/check_assets.py` holds these rules, and
 `tools/roosttest_unit/test_check_assets.py` tests them.
 
