@@ -559,6 +559,15 @@ fn uninstall_removes_only_what_roostctl_wrote() {
     refuses_uninstall(&world, &[], "may have been edited");
     gone(&["--force"], "removed");
 
+    // With --force, a file that can't be read is no reason to keep the copy.
+    install(&[]);
+    let locked = dir.join("locked");
+    std::fs::write(&locked, "").expect("locked");
+    let nobody = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+    std::fs::set_permissions(&locked, nobody).expect("locked");
+    refuses_uninstall(&world, &[], "");
+    gone(&["--force"], "removed");
+
     std::fs::create_dir_all(&dir).expect("their skill");
     std::fs::write(&file, "theirs").expect("their skill");
     for flags in [&[][..], &["--force"]] {

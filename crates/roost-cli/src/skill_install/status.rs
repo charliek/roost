@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     check_parents, failed, io_failed, lossy, marker_files, marker_version, names_slot, places,
-    read_regular, same_dir, shell_word, with_env, Aside, Env, Places, FINDER_FILE, MARKER,
+    read_regular, same_dir, shell_word, with_env, Aside, Entries, Env, Places, FINDER_FILE, MARKER,
     MARKER_CAP,
 };
 use crate::error::CliError;
@@ -231,8 +231,8 @@ fn commands(project: bool, state: State, linked: bool) -> (Vec<&'static str>, Ve
 }
 
 /// Check the copy and the link, move both out of the places agents read,
-/// check again where nothing else writes, and only then delete. Any failure
-/// before that puts both back. `moved_from` is for the tests: it is given
+/// check again there, and only then delete what that last look found. Any
+/// failure before that puts both back. `moved_from` is for the tests: it is given
 /// each destination just moved, and can fail the uninstall there.
 fn uninstall(
     args: &UninstallArgs,
@@ -242,19 +242,19 @@ fn uninstall(
     let places = places(args.project, env)?;
     check_parents(&[&places.agents_root, &places.agents_skills], args.project)?;
     let canon = &places.canon;
-    let (state, copy) = inspect_copy(canon, env)?;
+    let (state, _) = read_marker(canon)?;
     if state != State::Missing {
-        check_removable(canon, copy.as_ref(), args.force)?;
+        check_removable(canon, canon, env, args.force)?;
     }
     let link = our_link(&places, args.project);
 
     let mut moved: Vec<(Aside, &Path)> = Vec::new();
+    let mut checked = None;
     let taken = (|| {
         if state != State::Missing {
             moved.push((take(canon, &places.agents_skills, "old")?, canon));
             moved_from(canon).map_err(|e| failed(e.to_string()))?;
-            let (_, copy) = inspect_copy(&moved[0].0.path, env)?;
-            check_removable(canon, copy.as_ref(), args.force)?;
+            checked = check_removable(&moved[0].0.path, canon, env, args.force)?;
         }
         if let Some((link, target)) = &link {
             let aside = take(link, &places.claude_skills, "oldlink")?;
@@ -290,7 +290,11 @@ fn uninstall(
     let leftovers: Vec<String> = moved
         .iter()
         .filter_map(|(aside, from)| {
-            let error = aside.discard().err()?;
+            let discarded = match &checked {
+                Some(entries) if *from == canon.as_path() => aside.discard_checked(entries),
+                _ => aside.discard(),
+            };
+            let error = discarded.err()?;
             Some(format!(
                 "what was at {} is still at {} ({error})",
                 from.display(),
@@ -339,22 +343,32 @@ fn put_back(aside: &Aside, to: &Path) -> Result<(), String> {
     aside.restore(to)
 }
 
-/// An error unless a copy as inspected may be removed. `canon` is where it
-/// was installed.
-fn check_removable(canon: &Path, copy: Option<&ManagedCopy>, force: bool) -> Result<(), CliError> {
+/// An error unless the copy at `at` may be removed. `canon` is where it was
+/// installed. Without `force`, returns what is in it, so that no more than
+/// that goes. With `force` the marker alone decides, and everything goes,
+/// files that cannot be read too.
+fn check_removable(
+    at: &Path,
+    canon: &Path,
+    env: &Env<'_>,
+    force: bool,
+) -> Result<Option<Entries>, CliError> {
     let shown = canon.display();
-    let why = match copy.map(|copy| copy.edited) {
-        None => {
-            return Err(failed(format!(
-                "{shown} was not written by {CLI}, so it stays; if nobody needs it, remove it \
-                 with `rm -r {}`",
-                shell_word(canon)
-            )))
-        }
-        Some(Some(false)) => return Ok(()),
-        Some(_) if force => return Ok(()),
-        Some(Some(true)) => "was edited",
-        Some(None) => "may have been edited",
+    let (_, Some(marker)) = read_marker(at)? else {
+        return Err(failed(format!(
+            "{shown} was not written by {CLI}, so it stays; if nobody needs it, remove it \
+             with `rm -r {}`",
+            shell_word(canon)
+        )));
+    };
+    if force {
+        return Ok(None);
+    }
+    let tree = read_tree(at).map_err(|e| io_failed("cannot read", at, &e))?;
+    let why = match compare(&marker, tree.as_ref(), env).edited {
+        Some(false) => return Ok(tree.map(|tree| tree.entries)),
+        Some(true) => "was edited",
+        None => "may have been edited",
     };
     Err(failed(format!(
         "{shown} {why} since {CLI} wrote it; re-run with --force to remove it"
@@ -363,6 +377,16 @@ fn check_removable(canon: &Path, copy: Option<&ManagedCopy>, force: bool) -> Res
 
 /// What is at `dir`, and how it compares when it is managed.
 fn inspect_copy(dir: &Path, env: &Env<'_>) -> Result<(State, Option<ManagedCopy>), CliError> {
+    let (state, marker) = read_marker(dir)?;
+    let Some(marker) = marker else {
+        return Ok((state, None));
+    };
+    let tree = read_tree(dir).map_err(|e| io_failed("cannot read", dir, &e))?;
+    Ok((state, Some(compare(&marker, tree.as_ref(), env))))
+}
+
+/// What is at `dir`, and its marker when it is managed.
+fn read_marker(dir: &Path) -> Result<(State, Option<String>), CliError> {
     match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((State::Missing, None)),
         Err(e) => return Err(io_failed("cannot inspect", dir, &e)),
@@ -379,24 +403,28 @@ fn inspect_copy(dir: &Path, env: &Env<'_>) -> Result<(State, Option<ManagedCopy>
     let marker =
         read_regular(&path, MARKER_CAP, false).map_err(|e| io_failed("cannot read", &path, &e))?;
     let marker = String::from_utf8(marker).unwrap_or_default();
-    let (Some(version), Some(_)) = (marker_version(&marker), marker_files(&marker)) else {
+    // `marker_files` is `None` too when `marker_version` is.
+    if marker_files(&marker).is_none() {
         return Ok((State::Unmanaged, None));
-    };
-    let now = tree_fingerprint(dir).map_err(|e| io_failed("cannot read", dir, &e))?;
+    }
+    Ok((State::Managed, Some(marker)))
+}
+
+/// A managed copy holding `tree`, next to its marker and to what this
+/// binary ships.
+fn compare(marker: &str, tree: Option<&Tree>, env: &Env<'_>) -> ManagedCopy {
+    let now = tree.map(|tree| tree.fingerprint.as_str());
     let ours = shipped(env.files);
     let (edited, outdated) = match marker.lines().find_map(fingerprint_line) {
-        Some(wrote) => (Some(now.as_deref() != Some(wrote)), wrote != ours),
-        None if now.as_ref() == Some(&ours) => (Some(false), false),
+        Some(wrote) => (Some(now != Some(wrote)), wrote != ours),
+        None if now == Some(ours.as_str()) => (Some(false), false),
         None => (None, true),
     };
-    Ok((
-        State::Managed,
-        Some(ManagedCopy {
-            installed_version: version.to_string(),
-            edited,
-            outdated,
-        }),
-    ))
+    ManagedCopy {
+        installed_version: marker_version(marker).unwrap_or_default().to_string(),
+        edited,
+        outdated,
+    }
 }
 
 /// The marker's last line: the fingerprint of the files written beside it.
@@ -433,13 +461,20 @@ fn fingerprint(sums: &BTreeMap<String, String>) -> String {
     sha256(lines.as_bytes())
 }
 
-/// The fingerprint of the files in `root`, or `None` when something there
-/// is not a plain file that an install could have written.
-fn tree_fingerprint(root: &Path) -> io::Result<Option<String>> {
-    let mut found = Vec::new();
-    super::walk(root, Path::new(""), &mut found)?;
+/// What is in a skill directory.
+struct Tree {
+    fingerprint: String,
+    /// Every path in it, the marker too.
+    entries: Entries,
+}
+
+/// The files in `root`, or `None` when something there is not a plain file
+/// that an install could have written.
+fn read_tree(root: &Path) -> io::Result<Option<Tree>> {
+    let mut entries = Entries::new();
+    super::walk(root, Path::new(""), &mut entries)?;
     let mut sums = BTreeMap::new();
-    for (rel, kind) in found {
+    for (rel, kind) in &entries {
         if kind.is_dir() {
             continue;
         }
@@ -449,7 +484,7 @@ fn tree_fingerprint(root: &Path) -> io::Result<Option<String>> {
         if path == MARKER || rel.file_name() == Some(FINDER_FILE.as_ref()) {
             continue;
         }
-        let file = root.join(&rel);
+        let file = root.join(rel);
         if fs::symlink_metadata(&file)?.len() > FILE_CAP {
             return Ok(None);
         }
@@ -457,7 +492,11 @@ fn tree_fingerprint(root: &Path) -> io::Result<Option<String>> {
             .map_err(|e| io::Error::other(format!("{}: {e}", rel.display())))?;
         sums.insert(path.to_string(), sha256(&bytes));
     }
-    Ok(Some(fingerprint(&sums)))
+    let fingerprint = fingerprint(&sums);
+    Ok(Some(Tree {
+        fingerprint,
+        entries,
+    }))
 }
 
 #[cfg(test)]
@@ -503,7 +542,10 @@ mod tests {
         install(&env(&home));
         let dir = home.join(".agents/skills/roost");
         fs::write(dir.join("references/.DS_Store"), "").expect("finder");
-        let found = || tree_fingerprint(&dir).expect("read");
+        let found = || {
+            let tree = read_tree(&dir).expect("read");
+            tree.map(|tree| tree.fingerprint)
+        };
         assert_eq!(found().as_deref(), Some(vector));
         let large = dir.join("large");
         let file = fs::File::create(&large).expect("large");
@@ -570,6 +612,45 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(fs::read_to_string(&dir).expect("new"), "new");
+    }
+
+    /// A program with the folder open can add a file after the last look.
+    #[test]
+    fn a_file_that_came_late_survives_the_uninstall() {
+        for late in [false, true] {
+            let (_scratch, home) = home();
+            let env = env(&home);
+            install(&env);
+            let dir = home.join(".agents/skills/roost");
+            // Neither counts as an edit, so both go with the copy.
+            fs::write(dir.join("references/.DS_Store"), "").expect("finder");
+            fs::create_dir(dir.join("empty")).expect("empty");
+            let holder = || {
+                let held = names(&home.join(".agents"));
+                let held = held.iter().find(|name| *name != "skills");
+                held.map(|name| home.join(".agents").join(name))
+            };
+            // The link moves after the last look at the copy.
+            let gone = uninstall(&UninstallArgs::default(), &env, &|from| {
+                if late && from != dir {
+                    fs::write(
+                        holder().expect("held").join("entry/references/notes"),
+                        "keep",
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("uninstall");
+            assert!(fs::symlink_metadata(&dir).is_err());
+            let held = holder();
+            assert_eq!(held.is_some(), late);
+            if let Some(held) = held {
+                let notes = held.join("entry/references/notes");
+                assert_eq!(fs::read_to_string(notes).expect("kept"), "keep");
+                let note = gone.note.expect("note");
+                assert!(note.contains(&lossy(&held)), "{note}");
+            }
+        }
     }
 
     #[test]

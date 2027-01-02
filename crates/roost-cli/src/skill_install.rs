@@ -819,6 +819,26 @@ impl Aside {
     fn discard(&self) -> io::Result<()> {
         fs::remove_dir_all(&self.holder)
     }
+
+    /// Delete a moved directory, and in it only `entries`. A program that
+    /// still has it open can add a file after the last look, and the
+    /// directory that holds such a file is not empty, so both stay.
+    fn discard_checked(&self, entries: &Entries) -> io::Result<()> {
+        let gone = |removed: io::Result<()>| match removed {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        for (rel, kind) in entries.iter().rev() {
+            let path = self.path.join(rel);
+            gone(if kind.is_dir() {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            })?;
+        }
+        fs::remove_dir(&self.path)?;
+        fs::remove_dir(&self.holder)
+    }
 }
 
 fn write_stage(stage: &Path, files: &[(&str, &str)], marker: &str) -> Result<(), CliError> {
@@ -885,8 +905,11 @@ fn plain_relative(path: &str) -> bool {
         && !path.is_empty()
 }
 
+/// Paths in a directory, each after the directory that holds it.
+type Entries = Vec<(PathBuf, fs::FileType)>;
+
 /// Every entry under `root`, relative to it, without following a link.
-fn walk(root: &Path, rel: &Path, found: &mut Vec<(PathBuf, fs::FileType)>) -> io::Result<()> {
+fn walk(root: &Path, rel: &Path, found: &mut Entries) -> io::Result<()> {
     for entry in fs::read_dir(root.join(rel))? {
         let entry = entry?;
         let path = rel.join(entry.file_name());

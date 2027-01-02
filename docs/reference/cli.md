@@ -1544,6 +1544,10 @@ Both are checked before anything changes, moved out of the directories
 agents read, and checked again before they are deleted. A failure on the
 way puts both back.
 
+Without `--force`, only what the last check found is deleted. A file that
+another program adds after it stays, and `note` says where. With
+`--force`, everything in the copy goes, files that can't be read too.
+
 `--json` prints `cli`, `version`, `scope` and `skills`. Its one entry has
 `skill`, `status` (`removed` or `absent`), `dir`, and `link` when a link
 was removed. `note` names anything that could not be deleted after the
